@@ -15,7 +15,7 @@
 2. Write the section for people downloading the update. Use a few bullets about what changed and `###` for optional subheadings. The full section heading becomes the GitHub release title. Its body becomes the release description, followed by download and signing links. The job reports an error before building if the matching section is missing, empty, or duplicated.
 3. Push the bump and changelog commit to `main`. A push with the same version runs the usual checks. A version increase builds the Windows ZIP and submits it to SignPath after the tests pass.
 
-For a source-only release, put `<!-- source-only -->` on the first line of the section body. The workflow then waits for tests and publishes the release with GitHub's source archives. Later releases use the signing workflow by default.
+For a source-only release, put `<!-- source-only -->` on the first line of the section body. The workflow then waits for tests and publishes the Windows setup script with GitHub's source archives. Later releases use the signing workflow by default.
 
 Open the signing request from the GitHub Actions log or SignPath notification, verify the commit and version, and approve it within one hour. GitHub Actions verifies both timestamped signatures, then publishes the `vX.Y.Z` release and its `ai-multi-instance-vX.Y.Z-windows.zip` asset under [Releases](https://github.com/Zoltak-Dev/ai-multi-instance/releases).
 

@@ -203,6 +203,9 @@ jobs:
       ZIP_NAME: ai-multi-instance-v${{ needs.version.outputs.number }}-windows.zip
       SOURCE_ONLY: ${{ needs.version.outputs.source_only }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         if: needs.sign.result == 'success'
         with:
@@ -217,8 +220,10 @@ jobs:
           RELEASE_NOTES_JSON: ${{ needs.version.outputs.notes }}
         run: |
           set -euo pipefail
-          zip="signed/$ZIP_NAME"
-          if [[ "$SOURCE_ONLY" != true ]]; then test -s "$zip"; fi
+          installer=install-ai-multi-instance.bat
+          assets=("$installer")
+          if [[ "$SOURCE_ONLY" != true ]]; then assets+=("signed/$ZIP_NAME"); fi
+          for asset in "${assets[@]}"; do test -s "$asset"; done
           marker="<!-- windows-release:$GITHUB_SHA -->"
           tag_sha=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" \
             "refs/tags/$TAG" "refs/tags/$TAG^{}" | sort -k2 | tail -n 1 | cut -f1)
@@ -233,9 +238,9 @@ jobs:
             fi
             if jq -e '.isDraft == false' <<< "$release" >/dev/null; then
               test "$tag_sha" = "$GITHUB_SHA"
-              if [[ "$SOURCE_ONLY" != true ]]; then
-                jq -e --arg zip "$ZIP_NAME" '.assets | any(.name == $zip and .size > 0)' <<< "$release" >/dev/null
-              fi
+              for asset in "${assets[@]}"; do
+                jq -e --arg name "${asset##*/}" '.assets | any(.name == $name and .size > 0)' <<< "$release" >/dev/null
+              done
               exit 0
             fi
             if [[ -z "$tag_sha" ]] && ! jq -e --arg sha "$GITHUB_SHA" '.targetCommitish == $sha' <<< "$release" >/dev/null; then
@@ -245,7 +250,7 @@ jobs:
           else
             source_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$GITHUB_SHA"
             description=$(jq -er 'strings | select(length > 0)' <<< "$RELEASE_NOTES_JSON")
-            installer_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v2.1.0/install-ai-multi-instance.bat"
+            installer_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$TAG/$installer"
             downloads="Download [install-ai-multi-instance.bat]($installer_url) for Windows setup, or use **Source code (zip)** under **Assets** and follow the [manual installation instructions]($source_url/README.md#install)."
             if [[ "$SOURCE_ONLY" != true ]]; then
               downloads="$downloads"$'\n\n'"The signed Windows ZIP is also available under **Assets**."
@@ -255,5 +260,5 @@ jobs:
             gh release create "$TAG" --draft --target "$GITHUB_SHA" --title "$RELEASE_TITLE" \
               --notes "$notes"
           fi
-          if [[ "$SOURCE_ONLY" != true ]]; then gh release upload "$TAG" "$zip" --clobber; fi
+          gh release upload "$TAG" "${assets[@]}" --clobber
           gh release edit "$TAG" --draft=false

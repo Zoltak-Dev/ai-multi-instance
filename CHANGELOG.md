@@ -5,6 +5,9 @@
 ## Unreleased
 
 - Add a Windows setup script that finds or installs Git and Python, then puts AI Multi-Instance on the desktop with a shortcut.
+- Attach the Windows installer to each GitHub release so the direct download stays current.
+- Add Codex AFK for continuing a Desktop goal across signed-in accounts, with a quota budget and a stop control.
+- Cycle compact, detailed, and hidden quota views in the menu. Show sign-in actions and allow refreshing one or all accounts.
 
 ## v2.1.0 — Shared history and live usage
 
