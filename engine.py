@@ -105,7 +105,7 @@ MANAGER_VERSION = "2.1.0"
 _GITHUB_REPO = "Zoltak-Dev/ai-multi-instance"
 _GITHUB_URL = f"https://github.com/{_GITHUB_REPO}"
 _SOURCE_ARCHIVE_REVISION = "$Format:%H$"
-_SOURCE_UPDATE_FILES = {"main.py", "engine.py", "usage.py", "launcher.pyw"}
+_SOURCE_UPDATE_FILES = {"main.py", "engine.py", "usage.py", "launcher.pyw", "afk.py"}
 
 
 # --- Consolidated state (state.json) -------------------------------------- #
@@ -137,6 +137,21 @@ def set_sort_by_usage(enabled: bool) -> None:
     with file_lock(STATE_FILE.with_suffix(".lock")):
         state = _load_state()
         state["sort_by_usage"] = enabled
+        _save_state(state)
+
+
+USAGE_VIEWS = ("compact", "details", "hidden")
+
+
+def usage_view() -> str:
+    view = _load_state().get("usage_view")
+    return view if view in USAGE_VIEWS else "compact"
+
+
+def set_usage_view(view: str) -> None:
+    with file_lock(STATE_FILE.with_suffix(".lock")):
+        state = _load_state()
+        state["usage_view"] = view
         _save_state(state)
 
 
@@ -704,8 +719,8 @@ def launch_profile(name: str, exe: Path | None = None) -> None:
 
 # --- Codex account switching ---------------------------------------------- #
 
-def shared_codex_history() -> bool:
-    return _current is CODEX and _load_state().get("codex_shared_history", True) is True
+def shared_codex_history(app: App | None = None) -> bool:
+    return (app or _current) is CODEX and _load_state().get("codex_shared_history", True) is True
 
 
 def toggle_codex_history() -> bool:
@@ -840,8 +855,8 @@ def _codex_default_env() -> dict[str, str]:
     return env
 
 
-def _codex_profile_auth(name: str) -> Path:
-    profile = _profile_path(name)
+def _codex_profile_auth(name: str, profiles_dir: Path | None = None) -> Path:
+    profile = _profile_path(name, profiles_dir)
     if not profile.is_dir():
         raise RuntimeError(f"Codex profile '{name}' does not exist.")
     return profile / ".codex" / "auth.json"
@@ -960,8 +975,8 @@ def _latest_codex_profile(matches: list[tuple[str, Path, bytes]]) -> tuple[str, 
 
 
 def _save_outgoing_codex_auth(data: bytes, identity: tuple[str, str], main: Path,
-                              running: dict[str, list[int]]) -> None:
-    matches = list(_matching_codex_profiles(identity))
+                              running: dict[str, list[int]], profiles_dir: Path | None = None) -> None:
+    matches = list(_matching_codex_profiles(identity, profiles_dir))
     if matches:
         _, path, saved = _latest_codex_profile(matches)
         if saved != data and main.stat().st_mtime_ns > path.stat().st_mtime_ns:
@@ -970,14 +985,14 @@ def _save_outgoing_codex_auth(data: bytes, identity: tuple[str, str], main: Path
         return
     name = "Original main account"
     suffix = 2
-    while (PROFILES_DIR / name).exists():
+    while ((profiles_dir or PROFILES_DIR) / name).exists():
         name = f"Original main account {suffix}"
         suffix += 1
-    _write_atomic(_profile_path(name) / ".codex" / "auth.json", data)
+    _write_atomic(_profile_path(name, profiles_dir) / ".codex" / "auth.json", data)
 
 
-def _read_profile_login(name: str) -> tuple[Path, bytes, tuple[str, str]]:
-    target = _codex_profile_auth(name)
+def _read_profile_login(name: str, profiles_dir: Path | None = None) -> tuple[Path, bytes, tuple[str, str]]:
+    target = _codex_profile_auth(name, profiles_dir)
     try:
         data, identity = _codex_auth(target)
     except FileNotFoundError:
@@ -987,65 +1002,83 @@ def _read_profile_login(name: str) -> tuple[Path, bytes, tuple[str, str]]:
     return target, data, identity
 
 
+def _install_shared_codex_login(login: tuple[Path, bytes, tuple[str, str]], main: Path,
+                                running: dict[str, list[int]], profiles_dir: Path | None = None,
+                                ) -> tuple[bytes | None, int | None] | None:
+    """Install a login while the main slot is closed and the switch lock is held."""
+    target, data, identity = login
+    try:
+        previous, active = _codex_auth(main)
+        previous_mtime = main.stat().st_mtime_ns
+    except FileNotFoundError:
+        previous, active, previous_mtime = None, None, None
+    if active == identity and (previous == data or previous_mtime >= target.stat().st_mtime_ns):
+        return None
+    if previous is not None and active != identity:
+        if active is None:
+            raise RuntimeError("The main Codex login changed during the switch. Try again.")
+        _save_outgoing_codex_auth(previous, active, main, running, profiles_dir)
+    _write_atomic(main, data)
+    return previous, previous_mtime
+
+
 def launch_account(name: str, exe: Path | None = None, *,
-                   confirm_restart: Callable[[frozenset[int]], bool] | None = None) -> bool:
+                   confirm_restart: Callable[[frozenset[int]], bool] | None = None,
+                   codex_chat: str | None = None) -> bool:
     """Launch a named account using the selected history mode."""
-    if not _launch_account(name, exe, confirm_restart):
+    if not _launch_account(name, exe, confirm_restart, codex_chat):
         return False
     _record_launch()
     return True
 
 
 def _launch_account(name: str, exe: Path | None,
-                    confirm_restart: Callable[[frozenset[int]], bool] | None) -> bool:
-    if _current is not CODEX:
+                    confirm_restart: Callable[[frozenset[int]], bool] | None,
+                    codex_chat: str | None = None) -> bool:
+    if _current is not CODEX and not codex_chat:
         if not _profile_path(name).is_dir():
             raise RuntimeError(f"{_current.display} profile '{name}' does not exist.")
         launch_profile(name, exe=exe)
         return True
 
+    profiles_dir = PROJECT_DIR / CODEX.profiles_dirname if codex_chat else None
     with _codex_switch_lock():
-        target, data, identity = _read_profile_login(name)
+        login = _read_profile_login(name, profiles_dir)
+        target, data, identity = login
 
         main = codex_main_home() / "auth.json"
-        if not shared_codex_history():
+        if not (shared_codex_history(CODEX) if codex_chat else shared_codex_history()):
+            if codex_chat:
+                raise RuntimeError("Choose Shared history to run Codex AFK.")
             _launch_isolated_codex(name, exe, target, identity, main)
             return True
 
-        exe = exe or find_app_exe()
+        exe = exe or (find_app_exe(app=CODEX) if codex_chat else find_app_exe())
         if exe is None:
             raise RuntimeError("Codex desktop is not installed.")
-        running = running_profiles()
-        _check_codex_profiles_closed(_matching_codex_profiles(identity), running)
+        launch_options = {"codex_chat": codex_chat} if codex_chat else {}
+        running = running_instances(CODEX)[0] if codex_chat else running_profiles()
+        _check_codex_profiles_closed(_matching_codex_profiles(identity, profiles_dir), running)
         if main.is_file():
             previous, active = _codex_auth(main)
             if active is None:
                 raise RuntimeError("Shared history mode requires a ChatGPT login on the main Codex profile.")
             if active == identity and (previous == data or main.stat().st_mtime_ns >= target.stat().st_mtime_ns):
-                launch_default_slot(exe)
+                launch_default_slot(exe, **launch_options)
                 return True
-        if close_default_slot(wait=20, confirm_restart=confirm_restart) is None:
+        slot = {"app": CODEX} if codex_chat else {}
+        if close_default_slot(wait=20, confirm_restart=confirm_restart, **slot) is None:
             return False
+        replaced = _install_shared_codex_login(login, main, running, profiles_dir)
         try:
-            previous, active = _codex_auth(main)
-            previous_mtime = main.stat().st_mtime_ns
-        except FileNotFoundError:
-            previous, active, previous_mtime = None, None, None
-        if active == identity and (previous == data or previous_mtime >= target.stat().st_mtime_ns):
-            launch_default_slot(exe)
-            return True
-        if previous is not None and active != identity:
-            if active is None:
-                raise RuntimeError("The main Codex login changed during the switch. Try again.")
-            _save_outgoing_codex_auth(previous, active, main, running)
-        _write_atomic(main, data)
-        try:
-            launch_default_slot(exe)
+            launch_default_slot(exe, **launch_options)
         except OSError:
-            if previous is None:
-                main.unlink()
-            else:
-                _write_atomic(main, previous, mtime_ns=previous_mtime)
+            if replaced is not None:
+                previous, previous_mtime = replaced
+                if previous is None:
+                    main.unlink()
+                else:
+                    _write_atomic(main, previous, mtime_ns=previous_mtime)
             raise
         return True
 
@@ -1217,27 +1250,31 @@ def _is_packaged_exe(exe_path: str, app: App) -> bool:
         return False
 
 
-def default_slot_pids() -> list[int]:
-    return running_instances()[1]
+def default_slot_pids(app: App | None = None) -> list[int]:
+    return (running_instances(app) if app else running_instances())[1]
 
 
 def close_default_slot(*, wait: float = 0.0,
-                       confirm_restart: Callable[[frozenset[int]], bool] | None = None) -> int | None:
+                       confirm_restart: Callable[[frozenset[int]], bool] | None = None,
+                       app: App | None = None) -> int | None:
     """Close the default-slot processes, optionally requiring them to exit."""
-    pids = default_slot_pids()
+    def live_pids() -> list[int]:
+        return default_slot_pids(app) if app else default_slot_pids()
+
+    pids = live_pids()
     if pids and confirm_restart is not None:
         approved = frozenset(pids)
         if not confirm_restart(approved):
             return None
-        pids = default_slot_pids()
+        pids = live_pids()
         if pids and frozenset(pids) != approved:
             raise RuntimeError("The main Codex window changed. Try switching again.")
     n = _kill_pids(pids)
     if wait > 0:
         deadline = time.monotonic() + wait
-        while default_slot_pids():
+        while live_pids():
             if time.monotonic() >= deadline:
-                raise RuntimeError(f"The main {_current.display} instance could not be closed.")
+                raise RuntimeError(f"The main {(app or _current).display} instance could not be closed.")
             time.sleep(0.5)
     return n
 
@@ -1246,14 +1283,20 @@ def default_slot_running() -> bool:
     return bool(default_slot_pids())
 
 
-def launch_default_slot(exe: Path | None = None) -> None:
+def launch_default_slot(exe: Path | None = None, *, codex_chat: str | None = None) -> None:
     """Launch the app on its default slot (no --user-data-dir)."""
-    exe = exe or find_app_exe()
+    app = CODEX if codex_chat else _current
+    exe = exe or (find_app_exe(app=app) if codex_chat else find_app_exe())
     if exe is None:
-        raise RuntimeError(f"{_current.display} not found. Is the desktop app installed?")
+        raise RuntimeError(f"{app.display} not found. Is the desktop app installed?")
+    args = [str(exe)]
+    if app is CODEX:
+        args.append("--force-renderer-accessibility")
+    if codex_chat:
+        args.append(f"codex://threads/{codex_chat}")
     subprocess.Popen(
-        [str(exe)],
-        env=_codex_default_env() if _current is CODEX else None,
+        args,
+        env=_codex_default_env() if app is CODEX else None,
         creationflags=DETACHED_FLAGS, close_fds=True,
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
     )

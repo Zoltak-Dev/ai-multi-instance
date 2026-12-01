@@ -41,7 +41,7 @@ import sqlite3
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from ctypes import POINTER, byref, c_char_p, c_ubyte, c_void_p, cast, create_string_buffer, sizeof
 from ctypes import wintypes
 from dataclasses import dataclass, field, replace
@@ -379,6 +379,8 @@ class ProfileUsage:
     quota_key: str = field(default="", repr=False, compare=False)
     temporary_error: bool = False
     checked_at: float = field(default=0.0, repr=False, compare=False)
+    rate_limited: bool = field(default=False, repr=False, compare=False)
+    login_issue: str = ""
 
 
 _QUOTA_CACHE_TTL = 7 * 24 * 3600
@@ -488,8 +490,11 @@ def _usage_request_error(error: Exception) -> str:
 def _set_usage_error(result: ProfileUsage, error: Exception) -> None:
     result.error = _usage_request_error(error)
     result.temporary_error = not isinstance(error, urllib.error.HTTPError) or error.code not in (401, 403)
-    if isinstance(error, urllib.error.HTTPError) and error.fp is not None:
-        error.close()
+    if isinstance(error, urllib.error.HTTPError):
+        if error.code == 401:
+            result.login_issue = "Session expired"
+        if error.fp is not None:
+            error.close()
 
 
 def _window_label(seconds) -> str:
@@ -519,6 +524,8 @@ def _fetch_claude(name: str, profile_dir: Path) -> ProfileUsage:
                 "locked": "login data locked — close the instance and reload",
                 "unreadable": "login data unreadable",
             }.get(status, "not signed in")
+            if status == "absent":
+                res.login_issue = "Signed out"
             return res
 
     res.quota_key = _quota_key("claude", session)
@@ -592,6 +599,7 @@ def _fetch_codex(name: str, profile_dir: Path) -> ProfileUsage:
         saved = json.loads(auth.read_text("utf-8"))
     except FileNotFoundError:
         res.error = "not signed in"
+        res.login_issue = "Signed out"
         return res
     except (OSError, ValueError):
         res.error = "login data unreadable"
@@ -603,6 +611,7 @@ def _fetch_codex(name: str, profile_dir: Path) -> ProfileUsage:
     access, account_id = tokens.get("access_token"), tokens.get("account_id")
     if not access:
         res.error = "not signed in"
+        res.login_issue = "Signed out"
         return res
     res.quota_key = _codex_quota_key(saved)
     try:
@@ -610,6 +619,7 @@ def _fetch_codex(name: str, profile_dir: Path) -> ProfileUsage:
         email = data.get("email")
         res.account = email if isinstance(email, str) and email else "—"
         rl = data.get("rate_limit") or {}
+        res.rate_limited = rl.get("allowed") is False or rl.get("limit_reached") is True
         for win in (rl.get("primary_window"), rl.get("secondary_window")):
             if not isinstance(win, dict):
                 continue
@@ -645,7 +655,8 @@ def session_snapshot(profile_dir: Path) -> dict:
     return {"sessionKey": has_sk, "oauth": claude_oauth_saved(profile_dir / "config.json")}
 
 
-def fetch_as_ready(targets: list[tuple[str, Path]], app: str) -> Iterator[tuple[int, ProfileUsage]]:
+def fetch_as_ready(targets: list[tuple[str, Path]], app: str, *,
+                   check: Callable[[], None] | None = None) -> Iterator[tuple[int, ProfileUsage]]:
     """Fetch accounts in parallel and yield each result with its target index."""
     if not targets:
         return
@@ -671,8 +682,13 @@ def fetch_as_ready(targets: list[tuple[str, Path]], app: str) -> Iterator[tuple[
     def worker() -> None:
         while True:
             try:
+                if check is not None:
+                    check()
                 index, target = pending.get_nowait()
             except Empty:
+                return
+            except Exception as error:
+                completed.put((-1, error))
                 return
             try:
                 result = fetch_target(target)
@@ -685,15 +701,26 @@ def fetch_as_ready(targets: list[tuple[str, Path]], app: str) -> Iterator[tuple[
     for _ in range(min(8, len(targets))):
         Thread(target=worker, daemon=True).start()
     for _ in targets:
-        index, result = completed.get()
+        if check is None:
+            index, result = completed.get()
+        else:
+            while True:
+                check()
+                try:
+                    index, result = completed.get(timeout=0.2)
+                    break
+                except Empty:
+                    continue
         if isinstance(result, BaseException):
             raise result
         yield index, result
 
 
-def fetch_all(targets: list[tuple[str, Path]], app: str = "claude") -> list[ProfileUsage]:
+def fetch_all(targets: list[tuple[str, Path]], app: str = "claude", *,
+              check: Callable[[], None] | None = None) -> list[ProfileUsage]:
     """Fetch usage for each (display name, directory) in target order."""
-    return [result for _, result in sorted(fetch_as_ready(targets, app))]
+    results = fetch_as_ready(targets, app, check=check) if check is not None else fetch_as_ready(targets, app)
+    return [result for _, result in sorted(results)]
 
 
 # --- Formatting helpers (consumed by the UI layer) ------------------------- #

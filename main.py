@@ -9,17 +9,22 @@ from __future__ import annotations
 
 import msvcrt
 import os
+import re
+import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from ctypes import Structure, byref, windll, wintypes
 from math import ceil, isfinite
 from pathlib import Path
-from queue import SimpleQueue
+from queue import Empty, SimpleQueue
 from typing import Optional
 
+import afk
 import engine
 import usage
 
@@ -75,6 +80,26 @@ def _draw(lines: list[str]) -> None:
 def _full_clear() -> None:
     sys.stdout.write("\033[2J\033[H")
     sys.stdout.flush()
+
+
+@contextmanager
+def _afk_console_input():
+    """Legacy console selection suspends writes while Quick Edit is enabled."""
+    try:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(0))
+    except OSError:
+        handle = None
+    kernel = windll.kernel32
+    mode = wintypes.DWORD()
+    extended_flags, quick_edit = 0x0080, 0x0040
+    changed = (handle is not None and kernel.GetConsoleMode(handle, byref(mode))
+               and mode.value & quick_edit
+               and kernel.SetConsoleMode(handle, (mode.value | extended_flags) & ~quick_edit))
+    try:
+        yield
+    finally:
+        if changed:
+            kernel.SetConsoleMode(handle, mode.value)
 
 
 def _hide_cursor() -> None:
@@ -137,20 +162,25 @@ _held_launch_keys: set[tuple[int, int]] = set()
 _ARROW_KEYS = {0x25: "LEFT", 0x26: "UP", 0x27: "RIGHT", 0x28: "DOWN"}
 
 
-def _read_console_key() -> _InputRecord | None:
+def _read_console_key(*, wait: bool = True) -> _InputRecord | None:
     try:
         handle = wintypes.HANDLE(msvcrt.get_osfhandle(0))
     except OSError:
         return None
     record, count = _InputRecord(), wintypes.DWORD()
-    if windll.kernel32.ReadConsoleInputW(handle, byref(record), 1, byref(count)) and count.value:
+    kernel = windll.kernel32
+    if not wait and (not kernel.PeekConsoleInputW(handle, byref(record), 1, byref(count)) or not count.value):
+        return None
+    if kernel.ReadConsoleInputW(handle, byref(record), 1, byref(count)) and count.value:
         return record
     return None
 
 
-def getkey() -> str:
-    record = _read_console_key()
+def getkey(*, wait: bool = True) -> str:
+    record = _read_console_key() if wait else _read_console_key(wait=False)
     if record is None:
+        if not wait:
+            return ""
         ch = msvcrt.getwch()
         if ch in ("\x00", "\xe0"):
             code = msvcrt.getwch()
@@ -301,6 +331,34 @@ def _usage_probe(app: engine.App, first_scan: threading.Event,
 
 
 # --- UI state ------------------------------------------------------------- #
+class AfkSession:
+    def __init__(self, thread_id: str, budget: int | None) -> None:
+        self.thread_id = thread_id
+        self.budget = budget
+        self.started = time.monotonic()
+        self.ended: float | None = None
+        self.finished_at: float | None = None
+        self.stop = threading.Event()
+        self.events: SimpleQueue[str | afk.Progress] = SimpleQueue()
+        self.progress = afk.Progress()
+        self.activity: list[str] = []
+        self.result: Future[str] = Future()
+
+    @property
+    def status(self) -> str:
+        if self.ended is not None:
+            return "Stopped" if self.result.result() == "AFK stopped." else "Ended"
+        if self.stop.is_set():
+            return "Stopping"
+        return "Waiting for quota" if self.progress.retry_at is not None else "Running"
+
+    @property
+    def status_color(self) -> str:
+        if self.ended is not None:
+            return GREY
+        return GREEN if self.status == "Running" else YELLOW
+
+
 # Row 0 is always the always-present "main instance" (the default slot, launched
 # without --user-data-dir). Rows 1.. are the real profiles. So cursor 0 = main.
 class State:
@@ -315,6 +373,25 @@ class State:
         self.closing: tuple[engine.App, Future[str]] | None = None
         self.refreshing: tuple[engine.App, Future[str]] | None = None
         self.sort_by_usage = engine.sort_by_usage()
+        self.usage_view = engine.usage_view()
+        self.afk_open = False
+        self.afk_session: AfkSession | None = None
+
+    @property
+    def afk_active(self) -> bool:
+        return self.afk_session is not None and self.afk_session.ended is None
+
+    def can_start_afk(self) -> bool:
+        return (not self.afk_active and not (self.closing is not None and self.closing[0] is engine.CODEX)
+                and engine.shared_codex_history())
+
+    def cycle_usage_view(self) -> None:
+        views = engine.USAGE_VIEWS
+        self.usage_view = views[(views.index(self.usage_view) + 1) % len(views)]
+        try:
+            engine.set_usage_view(self.usage_view)
+        except OSError:
+            self.status = f"{YELLOW}Could not save the usage view.{RESET}"
 
     def toggle_sort(self) -> None:
         self.sort_by_usage = not self.sort_by_usage
@@ -378,9 +455,25 @@ class State:
 
 # --- Rendering ------------------------------------------------------------ #
 _SEP = "─" * 50
+_SGR = re.compile(r"\x1b\[[\d;]*m")
 
 
-def render(state: State) -> list[str]:
+def _menu_links(items: list[str], columns: int) -> list[str]:
+    lines = []
+    line, used = "  ", 2
+    for item in items:
+        length = len(_SGR.sub("", item))
+        if used > 2 and used + 3 + length >= columns:
+            lines.append(line)
+            line, used = "  ", 2
+        gap = " · " if used > 2 else ""
+        line += gap + item
+        used += len(gap) + length
+    return [*lines, line]
+
+
+def render(state: State, terminal: tuple[int, int] | None = None) -> list[str]:
+    columns, height = terminal or shutil.get_terminal_size()
     app = engine.current_app()
     is_claude = app is engine.CLAUDE
     shared_history = engine.shared_codex_history()
@@ -399,13 +492,22 @@ def render(state: State) -> list[str]:
     lines.append("")
     lines.append(f"  {_title(app)}   {GREY}v{engine.MANAGER_VERSION}{RESET}")
     other = engine.CODEX if is_claude else engine.CLAUDE
-    app_link = f"{th}{BOLD}C{RESET} Switch to {other.display}"
+    app_links = []
     if not is_claude:
         mode = "Shared history" if shared_history else "Isolated profiles"
-        profile_action = "Detach profile" if main_profile else "Attach profile"
-        profile_link = f"   ·   {th}{BOLD}D{RESET} {profile_action}" if shared_history else ""
-        app_link = f"{BOLD}{mode}{RESET}   ·   {th}{BOLD}H{RESET} Change mode{profile_link}   ·   {app_link}"
-    lines.append(f"  {app_link}")
+        app_links.extend([f"{BOLD}{mode}{RESET}", f"{th}{BOLD}H{RESET} Change mode"])
+        if shared_history:
+            profile_action = "Detach profile" if main_profile else "Attach profile"
+            app_links.append(f"{th}{BOLD}D{RESET} {profile_action}")
+    app_links.append(f"{th}{BOLD}C{RESET} Switch to {other.display}")
+    lines.extend(_menu_links(app_links, columns))
+    if state.afk_active:
+        session = state.afk_session
+        lines.extend(_menu_links([
+            f"{session.status_color}{BOLD}● AFK {session.status.lower()}{RESET}",
+            f"{th}{BOLD}A{RESET} View run",
+            *([f"{th}{BOLD}S{RESET} Stop AFK"] if not session.stop.is_set() else []),
+        ], columns))
     lines.append("")
 
     # Row 0 = main instance, then the profiles.
@@ -413,12 +515,20 @@ def render(state: State) -> list[str]:
     width = min(max(len(n) for n in names), 22)
     account = f" ({_ellip(main_profile, width)})" if main_profile and not show_named_profile else ""
     status_column = max(width, len(MAIN_LABEL) + len(account))
+    compact_windows = set()
+    if state.usage_view == "compact":
+        for name in (main_profile, *state.profiles):
+            entry = cached.get((app, name))
+            if entry and (result := entry[1]) and result.ok:
+                compact_windows.update(label for label, _, _ in result.rows if label in ("5h", "7d"))
+    compact_quota_span = 10 * len(compact_windows)
 
     def running_tag(on: bool) -> str:
         if snapshot is None:
             return " "
         return f"{GREEN}●{RESET}" if on else f"{GREY}○{RESET}"
 
+    profiles = []
     for i, name in enumerate(names):
         if i and name == state.hidden_profile:
             continue
@@ -431,8 +541,9 @@ def render(state: State) -> list[str]:
                 shown += f"{MINT_GREEN}{account}{RESET}"
             padding = " " * (status_column - len(name) - len(account) + 4)
             result = cached.get((app, main_profile))
-            badge = "" if show_named_profile else _usage_badge(result[1] if result else None)
-            lines.append(f"  {arrow}{shown}{padding}{tag}{badge}")
+            row = f"  {arrow}{shown}{padding}{tag}"
+            if show_named_profile:
+                result = None
         else:
             box = f"{GREEN}◉{RESET} " if name in state.checked else "  "
             shown = name if len(name) <= width else name[: width - 1] + "…"
@@ -440,17 +551,23 @@ def render(state: State) -> list[str]:
             tag = running_tag(name in running)
             result = cached.get((app, name))
             padding = " " * (status_column - len(shown) + 4)
-            lines.append(f"  {arrow}{box}{label}{padding}{tag}{_usage_badge(result[1] if result else None)}")
-    lines.extend(["", f"  {GREY}{_SEP}{RESET}"])
+            row = f"  {arrow}{box}{label}{padding}{tag}"
+        details = result[1] if result else None
+        if state.usage_view == "details" or (details and details.login_issue):
+            block = _usage_detail(row, details, columns - 1, is_main=i == 0)
+        elif state.usage_view == "compact":
+            check = _usage_check(details)
+            badge = _usage_badge(details, align_five_hour="5h" in compact_windows)
+            if badge != check and len(_SGR.sub("", row + check)) + compact_quota_span >= columns:
+                block = [row + check, "      " + badge[len(check) + 1:]]
+            else:
+                block = [row + badge]
+        else:
+            block = [row + _usage_check(details)]
+        profiles.append((i, block))
+    actions = ["", f"  {GREY}{_SEP[:max(1, columns - 3)]}{RESET}"]
 
-    # Actions: 3 columns, numbered top-to-bottom down each column, theme-coloured.
-    def cell(num: str, label: str, width: int = 9) -> str:
-        if not num:
-            return " " * (width + 3)
-        return f"{th}{BOLD}{num}{RESET}  {label:<{width}}"
-
-    col1 = [cell("1", "Switch" if shared_history and not state.is_main() else "Launch"), cell("2", "Sign in"),
-            cell("3", "Close"), cell("4", "Rename")]
+    launch = "Switch" if shared_history and not state.is_main() else "Launch"
     if state.is_main():
         shortcut = "Delete menu link" if engine.manager_shortcut_path().exists() else "Create menu link"
     else:
@@ -459,21 +576,66 @@ def render(state: State) -> list[str]:
             shortcut = "Delete shortcut" if True in existing else "Create shortcut"
         else:
             shortcut = "Manage shortcuts"
-    col2 = [cell(num, label, 16)
-            for num, label in (("5", shortcut), ("6", "Delete"), ("7", "New"), ("", ""))]
-    col3 = [cell("8", "Usage"), cell("9", "Donate"), cell("0", "Quit"), cell("", "")]
-    for a, b, c in zip(col1, col2, col3):
-        lines.append(f"  {a}  {b}  {c}".rstrip())
+    narrow = columns < 53
+    usage_label = f"Usage · {state.usage_view.title()}"
+    afk_label = ""
+    if not is_claude or state.afk_session is not None:
+        afk_label = "AFK" if narrow else "Codex AFK"
+    if narrow:
+        shortcut = {"Create menu link": "Add link", "Create shortcut": "Add link",
+                    "Delete menu link": "Del link", "Delete shortcut": "Del link"}.get(shortcut, "Links")
+        usage_label = {"compact": "Usage Mini", "details": "Usage Full", "hidden": "Usage Off"}[state.usage_view]
+    rows = [
+        (("1", launch), ("5", shortcut), ("9", "Donate")),
+        (("2", "Sign in"), ("6", "Delete"), ("0", "Quit")),
+        (("3", "Close"), ("7", "New"), ("A", afk_label)),
+        (("4", "Rename"), ("8", usage_label), ("B", "Reload all" if narrow else "Refresh all")),
+    ]
+    widths = (7, 10, 0) if narrow else (7, 16, 0)
+    for row in rows:
+        cells = []
+        for (key, label), width in zip(row, widths):
+            text = f"{th}{BOLD}{key}{RESET}  {label}" if label else ""
+            cells.append(text + " " * (width + 3 - len(_SGR.sub("", text))))
+        actions.append("  " + (" " if narrow else "  ").join(cells).rstrip())
     sort_label = "quota" if state.sort_by_usage else "name"
-    footer = f"↑↓ Move · Space Select · T Sort ({sort_label}) · R Refresh"
+    footer = ["↑↓ Move", "Space Select", f"T Sort ({sort_label})", "R Refresh selected"]
     if client_version is not None:
         client = f"v{client_version}" if client_version else "not found"
-        footer += f"   ·   {app.display} client {client}"
-    lines.extend(["", f"  {DIM}{footer}{RESET}"])
+        footer.append(f"{app.display} client {client}")
+    actions.append("")
+    actions.extend(f"{DIM}{line}{RESET}" for line in _menu_links(footer, columns))
 
     # Status line: just the message (no fake input prompt), auto-cleared by loop.
     if state.status:
-        lines.extend(["", f"  {state.status}"])
+        actions.extend(["", f"  {state.status}"])
+    available = max(1, height - len(lines) - len(actions))
+    return [*lines, *_visible_profiles(profiles, state.cursor, available), *actions]
+
+
+def _visible_profiles(profiles: list[tuple[int, list[str]]], cursor: int, available: int) -> list[str]:
+    selected = next((index for index, (row, _) in enumerate(profiles) if row == cursor), 0)
+    start = 0
+    occupied = sum(len(block) for _, block in profiles[:selected + 1])
+    while occupied > available and start < selected:
+        occupied -= len(profiles[start][1])
+        start += 1
+    lines = []
+    last_row = 0
+    more_below = False
+    for _, block in profiles[start:]:
+        if lines and len(lines) + len(block) > available:
+            more_below = True
+            break
+        last_row = len(lines)
+        lines.extend(block[:available])
+    if start and more_below and last_row == 0:
+        lines[0] = f"{GREY}↕{RESET}" + lines[0][1:]
+    else:
+        if start:
+            lines[0] = f"{GREY}↑{RESET}" + lines[0][1:]
+        if more_below:
+            lines[last_row] = f"{GREY}↓{RESET}" + lines[last_row][1:]
     return lines
 
 
@@ -522,6 +684,151 @@ def do_launch(state: State) -> None:
         state.status = f"{GREEN}✓ using '{names[0]}' in the main instance{RESET}"
     else:
         state.status = f"{GREEN}✓ launched {', '.join(names)}{RESET}"
+
+
+def _afk_clock(seconds: float) -> str:
+    hours, seconds = divmod(max(0, int(seconds)), 3600)
+    minutes, seconds = divmod(seconds, 60)
+    return f"{hours:02}:{minutes:02}:{seconds:02}"
+
+
+def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = None) -> list[str]:
+    now = time.monotonic() if now is None else now
+    columns, height = terminal
+    width = max(1, columns - 3)
+    th = _theme(engine.CODEX)
+    lines = ["", f"  {BOLD}{th}◆ Codex AFK{RESET}", f"  {GREY}{_SEP[:width]}{RESET}"]
+    session = state.afk_session
+    if session is None:
+        lines.extend(["", f"  {DIM}{_ellip('Start a /goal in Codex Desktop, then copy its chat link.', width)}{RESET}"])
+    else:
+        progress = session.progress
+        lines.extend(["", f"  {BOLD}{session.status_color}● {session.status}{RESET}"])
+        elapsed = (session.ended if session.ended is not None else now) - session.started
+        lines.append(f"  Elapsed    {DIM}{_afk_clock(elapsed)}{RESET}")
+        if state.afk_active:
+            detail = progress.phase
+            if session.stop.is_set():
+                detail = ("Finishing the current account switch" if detail.startswith("Switching")
+                          else "Cancelling AFK · Codex Desktop stays open")
+            lines.append(f"  {DIM}{_ellip(detail, width)}{RESET}")
+        if progress.retry_at is not None and state.afk_active and not session.stop.is_set():
+            remaining = ceil(progress.retry_at - now)
+            retry = f"Quota check in {_afk_clock(remaining)}" if remaining > 0 else "Checking quotas…"
+            lines.append(f"  {DIM}{retry}{RESET}")
+        lines.append(f"  Chat       {DIM}{_ellip(session.thread_id, max(1, width - 11))}{RESET}")
+        lines.append(f"  Account    {MINT_GREEN}{_ellip(progress.account or '—', max(1, width - 11))}{RESET}")
+        lines.append(f"  Switches   {BOLD}{progress.switches}{RESET}")
+        budget = f"{session.budget}%" if session.budget is not None else "unlimited"
+        lines.append(f"  5h used    {BOLD}{progress.spent:g}%{RESET} {DIM}/ {budget}{RESET}")
+        if session.ended is not None:
+            lines.extend(["", f"  {_ellip(' '.join(session.result.result().split()), width)}"])
+            if session.status == "Stopped":
+                lines.append(f"  {DIM}{_ellip('To stop a turn already running, use Stop in Codex Desktop.', width)}{RESET}")
+
+    links = [f"{th}{BOLD}Esc{RESET} Back to menu"]
+    if state.afk_active:
+        if not session.stop.is_set():
+            links.insert(0, f"{th}{BOLD}S{RESET} Stop AFK")
+    elif state.can_start_afk():
+        links.insert(0, f"{th}{BOLD}Enter{RESET} {'New run' if session else 'Start'}")
+    else:
+        if engine.current_app() is not engine.CODEX:
+            hint = "Switch to Codex with C in the menu to start a new run."
+        elif not engine.shared_codex_history():
+            hint = "Choose Shared history with H in the menu to start."
+        else:
+            hint = "Wait for Codex Desktop to close before starting."
+        lines.extend(["", f"  {YELLOW}{_ellip(hint, width)}{RESET}"])
+    footer = _menu_links(links, columns)
+    if session is not None and session.activity:
+        available = height - len(lines) - len(footer) - 3
+        if available > 0:
+            lines.extend(["", f"  {GREY}Activity{RESET}"])
+            for message in session.activity[-min(4, available):]:
+                lines.append(f"  {DIM}{_ellip(' '.join(message.split()), width)}{RESET}")
+    return [*lines[:max(1, height - len(footer) - 1)], "", *footer]
+
+
+def _start_codex_afk(state: State) -> None:
+    columns, _ = shutil.get_terminal_size()
+    th = _theme(engine.CODEX)
+    _draw(["", f"  {BOLD}{th}◆ Codex AFK{RESET}", f"  {GREY}{_SEP[:max(1, columns - 3)]}{RESET}", "",
+           "  Paste the link to your /goal chat in Codex Desktop.", f"  {DIM}Example  {afk.CHAT_LINK_EXAMPLE}{RESET}", ""])
+    _show_cursor()
+    try:
+        while True:
+            target = ask("  Chat link or ID (empty to cancel): ")
+            if not target:
+                return
+            try:
+                thread_id = afk.chat_id(target)
+            except ValueError:
+                print(f"  {YELLOW}Use a Codex Desktop chat link or a valid chat ID.{RESET}")
+                continue
+            if afk.desktop_goal(thread_id) is not None:
+                break
+            print(f"  {YELLOW}No /goal found. Start one in Codex Desktop or paste another chat link.{RESET}")
+        while True:
+            amount = input("  Total 5h budget (e.g. 500%, empty = unlimited): ").strip()
+            if not amount:
+                budget = None
+                break
+            try:
+                budget = int(amount.removesuffix("%").strip())
+            except ValueError:
+                budget = 0
+            if budget > 0:
+                break
+            print("  Enter a positive whole percentage, such as 500%.")
+    except (EOFError, KeyboardInterrupt):
+        return
+    except (ValueError, OSError, sqlite3.Error) as error:
+        print(f"  {YELLOW}{error}{RESET}")
+        pause()
+        return
+    finally:
+        _held_launch_keys.clear()
+        _hide_cursor()
+        _full_clear()
+
+    session = state.afk_session = AfkSession(thread_id, budget)
+
+    def work() -> None:
+        try:
+            with _afk_console_input():
+                outcome = afk.run_desktop_goal(thread_id, session.events.put, budget=budget,
+                                               progress=session.events.put, stop=session.stop)
+        except afk.Stopped:
+            outcome = "AFK stopped."
+        except Exception as error:
+            outcome = f"AFK ended · {error}"
+        finally:
+            session.finished_at = time.monotonic()
+            _refresh_instances.set()
+            _refresh_usage[engine.CODEX].set()
+        session.result.set_result(outcome)
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _poll_afk(state: State) -> None:
+    session = state.afk_session
+    if session is None or session.ended is not None:
+        return
+    while True:
+        try:
+            event = session.events.get_nowait()
+        except Empty:
+            break
+        if isinstance(event, afk.Progress):
+            session.progress = event
+        elif not session.activity or session.activity[-1] != event:
+            session.activity = [*session.activity[-3:], event]
+    if session.result.done() and session.events.empty():
+        session.ended = session.finished_at if session.finished_at is not None else time.monotonic()
+        if not state.afk_open and state.pending_switch is None:
+            state.status = f"{DIM}Codex AFK ended · A View run{RESET}"
 
 
 def do_attach_or_detach(state: State) -> None:
@@ -982,17 +1289,23 @@ def _usage_remaining(used: float, *, width: int = 4) -> str:
     return f"{color}{usage.format_pct(remaining):>{width}}{RESET}"
 
 
-def _usage_badge(result: usage.ProfileUsage | None) -> str:
+def _usage_check(result: usage.ProfileUsage | None) -> str:
     if result is None:
         return ""
-    if not result.ok:
-        return f" {GREY}✓{RESET}"
-    parts = [f"{GREEN}✓{RESET}"]
-    for label in ("5h", "7d"):
-        used = _used_quota(result, label)
-        if used is not None:
-            parts.append(f"{_usage_remaining(used, width=0)} {GREY}({label}){RESET}")
-    return " " + " ".join(parts)
+    color = GREEN if result.ok else GREY
+    return f" {color}✓{RESET}"
+
+
+def _usage_badge(result: usage.ProfileUsage | None, *, align_five_hour: bool = False) -> str:
+    parts = [_usage_check(result)]
+    first, second = (_used_quota(result, label) for label in ("5h", "7d"))
+    if first is not None:
+        parts.append(f"{_usage_remaining(first)} {GREY}(5h){RESET}")
+    elif align_five_hour and second is not None:
+        parts.append(" " * 9)
+    if second is not None:
+        parts.append(f"{_usage_remaining(second)} {GREY}(7d){RESET}")
+    return " ".join(parts)
 
 
 def _used_quota(result: usage.ProfileUsage | None, label: str) -> float | None:
@@ -1006,36 +1319,68 @@ def _ellip(s: str, n: int) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
-def render_usage(results: list[usage.ProfileUsage], app_display: str, *,
-                 sort_by_usage: bool = False) -> list[str]:
-    n = len(results)
-    th = _theme(engine.current_app())
-    lines = [
-        "",
-        f"  {BOLD}{th}◆ Usage{RESET}   {DIM}{app_display} · {n} account{'' if n == 1 else 's'}{RESET}",
-        "",
-    ]
-    # One block per account: header line, then a row per limit with its own
-    # reset (5h, 7d/30d, and per-model like Fable) — nothing collapsed.
-    for r in results:
-        name = r.name
-        if not r.ok:
-            reason = r.error or "could not verify usage"
-            lines.append(f"  {th}{BOLD}{name}{RESET} {GREY}✓   ·{RESET}   {DIM}{reason}{RESET}")
-            lines.append("")
-            continue
-        account = f"   {GREY}·{RESET}   {DIM}{_ellip(r.account, 34)}{RESET}" if r.account else ""
-        lines.append(f"  {th}{BOLD}{name}{RESET}{account}")
-        if not r.rows:
-            lines.append(f"  {DIM}no usage limits reported by the app{RESET}")
-        for label, pct, reset in r.rows:
-            when = usage.humanize_reset(reset)
-            reset_txt = f"   {DIM}resets {when}{RESET}" if when != "—" else ""
-            lines.append(f"  {label:<7}  {_usage_remaining(pct)} left{reset_txt}")
-        lines.append("")
-    sort_label = "quota" if sort_by_usage else "name"
-    lines += [f"  {DIM}{BOLD}R{RESET}{DIM} reload   ·   {BOLD}T{RESET}{DIM} Sort ({sort_label})"
-              f"   ·   {BOLD}Enter{RESET}{DIM} back{RESET}", ""]
+def _login_status(result: usage.ProfileUsage, *, is_main: bool) -> str:
+    action = "Sign in in the app" if is_main else f"{BOLD}2{RESET}{DIM} Sign in"
+    return f"{YELLOW}{result.login_issue}{RESET}  {DIM}· {action}{RESET}"
+
+
+def _reset_suffix(reset: str, label: str = "") -> str:
+    when = usage.humanize_reset(reset)
+    if when == "—":
+        return f" ({label})" if label else ""
+    if label.endswith(("h", "d")) and label[:-1].isdigit():
+        label = ""
+    countdown = when.removeprefix("in ")
+    return f" ({label}, {countdown})" if label else f" ({countdown})"
+
+
+def _usage_detail(row: str, result: usage.ProfileUsage | None, width: int, *, is_main: bool = False) -> list[str]:
+    if result is None:
+        return [row]
+    indent = " " * 6
+    fields = []
+    primary = {}
+    account = ""
+    if result.login_issue:
+        fields.append(_login_status(result, is_main=is_main))
+    elif not result.ok:
+        reason = result.error or "Could not verify usage"
+        fields.append(f"{GREY}{reason}{RESET}")
+    else:
+        for label, pct, reset in result.rows:
+            if label in ("5h", "7d"):
+                suffix = _reset_suffix(reset)
+                percent = _usage_remaining(pct, width=4 if label == "5h" else 0)
+                primary[label] = f"{percent}{GREY}{suffix}{RESET}"
+            else:
+                fields.append(f"{_usage_remaining(pct)}{GREY}{_reset_suffix(reset, label)}{RESET}")
+        if primary:
+            fields.insert(0, " ".join(primary[label] for label in ("5h", "7d") if label in primary))
+        if not fields:
+            fields.append(f"{DIM}No limits reported{RESET}")
+        if result.account and result.account != "—":
+            account = result.account
+
+    row += _usage_check(result)
+    lines = [row]
+    used = len(_SGR.sub("", row))
+    gap = " " if result.ok and result.rows else "  "
+    for field in fields:
+        plain = _SGR.sub("", field)
+        if used + len(gap) + len(plain) > width:
+            lines.append(indent)
+            used, gap = len(indent), ""
+        if len(plain) > width - used - len(gap):
+            field = f"{DIM}{_ellip(plain, max(1, width - used - len(gap)))}{RESET}"
+        lines[-1] += gap + field
+        used += len(gap) + len(plain)
+        gap = "  "
+    if account:
+        gap = " · "
+        if used + len(gap) + len(account) <= width:
+            lines[-1] += f"{GREY}{gap}{account}{RESET}"
+        else:
+            lines.append(f"{indent}{GREY}{_ellip(account, max(1, width - len(indent)))}{RESET}")
     return lines
 
 
@@ -1078,30 +1423,44 @@ def _publish_usage(app: engine.App, root: Path, main_profile: str | None,
         _menu_usage = cached
 
 
-def refresh_selected_usage(state: State) -> None:
+def refresh_selected_usage(state: State, *, all_profiles: bool = False) -> None:
     if state.refreshing is not None:
         return
     app, root, name = engine.current_app(), engine.PROFILES_DIR, state.current_profile()
+    names = state.profiles.copy()
+    label = f"{app.display} accounts" if all_profiles else name or MAIN_LABEL
     future: Future[str] = Future()
 
     def fetch() -> None:
-        label = name or MAIN_LABEL
         try:
-            profile = engine.main_codex_profile(root) if name is None and app is engine.CODEX else None
-            target = _usage_targets(app, root, [], profile).get(None) if name is None else (name, root / name)
+            profile = (engine.main_codex_profile(root)
+                       if (all_profiles or name is None) and app is engine.CODEX else None)
             started = time.monotonic()
+            if all_profiles:
+                targets = _usage_targets(app, root, names, profile)
+                results = usage.fetch_all(list(targets.values()), app.key)
+                _publish_usage(app, root, profile, dict(zip(targets, results)), started)
+                verified = sum(result.ok for result in results)
+                color = GREEN if results and verified == len(results) else YELLOW
+                future.set_result(f"{color}Refreshed {verified}/{len(results)} {app.display} accounts.{RESET}")
+                return
+            target = _usage_targets(app, root, [], profile).get(None) if name is None else (name, root / name)
             result = (usage.fetch_all([target], app.key)[0] if target else
-                      usage.ProfileUsage(label, error="not signed in"))
+                      usage.ProfileUsage(label, error="not signed in", login_issue="Signed out"))
             _publish_usage(app, root, profile, {name: result}, started)
         except (OSError, RuntimeError, ValueError):
             future.set_result(f"{YELLOW}Could not refresh {label}.{RESET}")
             return
-        status = (f"{GREEN}✓ Refreshed {result.name}{RESET}" if result.ok else
-                  f"{YELLOW}{result.name} · {result.error}{RESET}")
+        if result.ok:
+            status = f"{GREEN}✓ Refreshed {result.name}{RESET}"
+        elif result.login_issue:
+            status = f"{result.name} · {_login_status(result, is_main=name is None)}"
+        else:
+            status = f"{YELLOW}{result.name} · {result.error}{RESET}"
         future.set_result(status)
 
     state.refreshing = (app, future)
-    state.status = f"{DIM}Refreshing {name or MAIN_LABEL}…{RESET}"
+    state.status = f"{DIM}Refreshing {label}…{RESET}"
     threading.Thread(target=fetch, daemon=True).start()
 
 
@@ -1112,55 +1471,6 @@ def _poll_usage_refresh(state: State) -> None:
             state.refreshing = None
             if app is engine.current_app() and state.pending_switch is None:
                 state.status = future.result()
-
-
-def _wait_for_live_usage(app: engine.App, targets: list[tuple[str, Path]]) -> list[usage.ProfileUsage] | None:
-    future: Future[list[usage.ProfileUsage]] = Future()
-
-    def fetch() -> None:
-        try:
-            future.set_result(usage.fetch_all(targets, app.key))
-        except BaseException as error:
-            future.set_exception(error)
-
-    _draw(["", f"  {BOLD}{_theme(app)}◆ Usage{RESET}", "", f"  {DIM}fetching…{RESET}", "",
-           f"  {DIM}Enter / Esc back{RESET}"])
-    threading.Thread(target=fetch, daemon=True).start()
-    while not future.done():
-        if msvcrt.kbhit():
-            if getkey() in ("ENTER", "ESC"):
-                return None
-        else:
-            time.sleep(0.05)
-    return future.result()
-
-
-def action_usage(state: State) -> None:
-    app = engine.current_app()
-    by_profile: dict[str | None, usage.ProfileUsage] = {}
-    reload = True
-    while True:
-        if reload:
-            profile = engine.main_codex_profile() if app is engine.CODEX else None
-            targets = _usage_targets(app, engine.PROFILES_DIR, state.profiles, profile)
-            if not targets:
-                return
-            started = time.monotonic()
-            fetched = _wait_for_live_usage(app, list(targets.values()))
-            if fetched is None:
-                return
-            by_profile = dict(zip(targets, fetched))
-            _publish_usage(app, engine.PROFILES_DIR, profile, by_profile, started)
-        state.order_profiles(state.profiles)
-        results = [by_profile[name] for name in (None, *state.profiles) if name in by_profile]
-        _draw(render_usage(results, app.display, sort_by_usage=state.sort_by_usage))
-        while (key := getkey()) not in ("r", "t", "ENTER", "ESC"):
-            pass
-        if key in ("ENTER", "ESC"):
-            return
-        reload = key == "r"
-        if key == "t":
-            state.toggle_sort()
 
 
 def _notice_delay(lines: list[str]) -> None:
@@ -1275,14 +1585,30 @@ def _show_update(update: str, url: str) -> bool:
 # --- Main loop ------------------------------------------------------------ #
 def _dispatch(key: str, state: State) -> bool:
     """Handle one key. Return False to quit. Modal actions repaint themselves."""
+    if key == "s" and state.afk_active:
+        state.afk_session.stop.set()
+        state.afk_open = True
+        return True
+    if state.afk_open:
+        if key in ("ESC", "a"):
+            state.afk_open = False
+        elif key == "ENTER" and state.can_start_afk():
+            _start_codex_afk(state)
+        return True
     if key and state.pending_switch is not None and key not in ("ENTER", "1"):
         state.pending_switch = None
         state.status = ""
     if not key or key == "ESC":
         return True
     if key == "0":
+        if state.afk_active:
+            state.status = f"{DIM}Open Codex AFK with A and stop it before quitting.{RESET}"
+            return True
         return False
     app = engine.current_app()
+    if state.afk_active and app is engine.CODEX and key in ("ENTER", "1", "2", "3", "4", "6", "7", "h", "d"):
+        state.status = f"{DIM}Codex AFK is using the profiles · A View run{RESET}"
+        return True
     if state.closing is not None and state.closing[0] is app and key in ("ENTER", "1", "2", "4", "6", "7", "h", "d"):
         state.status = f"{DIM}Closing {app.display}…{RESET}"
         return True
@@ -1296,6 +1622,8 @@ def _dispatch(key: str, state: State) -> bool:
         state.toggle_sort()
     elif key == "r":
         refresh_selected_usage(state)
+    elif key in ("b", "u"):
+        refresh_selected_usage(state, all_profiles=True)
     elif key in ("ENTER", "1"):
         do_launch(state)
     elif key == "2":
@@ -1312,6 +1640,8 @@ def _dispatch(key: str, state: State) -> bool:
                             else f"{GREEN}✓ Codex profiles launch separately{RESET}")
     elif key == "d" and app is engine.CODEX and engine.shared_codex_history():
         do_attach_or_detach(state)
+    elif key == "a" and (app is engine.CODEX or state.afk_session is not None):
+        state.afk_open = True
     elif key == "3":
         do_close(state)
     elif key == "4":
@@ -1325,7 +1655,7 @@ def _dispatch(key: str, state: State) -> bool:
     elif key == "c":
         do_switch(state)
     elif key == "8":
-        action_usage(state); _full_clear()
+        state.cycle_usage_view()
     elif key == "9":
         action_donate(); _full_clear()
     state.refresh()
@@ -1358,7 +1688,8 @@ def loop() -> None:
     prev_status = ""
     status_at = 0.0
     while True:
-        if not updates.empty():
+        _poll_afk(state)
+        if not state.afk_open and not state.afk_active and not updates.empty():
             if state.pending_switch is not None:
                 state.pending_switch = None
                 state.status = ""
@@ -1378,24 +1709,38 @@ def loop() -> None:
             prev_status = ""
 
         app = engine.current_app()
-        sig = (tuple(state.profiles), state.cursor, frozenset(state.checked), state.sort_by_usage,
-               _instances.get(app), _app_versions.get(app), _menu_usage, state.status, app.key)
-        if sig != last_sig:
-            _draw(render(state))
-            last_sig = sig
-        if msvcrt.kbhit():
-            try:
-                key = getkey()
-            except KeyboardInterrupt:
-                return
-            if not key:
-                continue
-            _hide_cursor()
-            if not _dispatch(key, state):
-                return
-            last_sig = None  # a modal action may have scrolled the screen
+        terminal = shutil.get_terminal_size()
+        session = state.afk_session
+        if state.afk_open:
+            elapsed = int(now - session.started) if state.afk_active else None
+            retry_at = session.progress.retry_at if state.afk_active else None
+            countdown = max(0, ceil(retry_at - now)) if retry_at is not None else None
+            sig = (state.afk_open, terminal, app, state.closing, session, elapsed, countdown,
+                   session.status if session else None, session.progress if session else None,
+                   tuple(session.activity) if session else ())
         else:
-            time.sleep(0.05)
+            timers = int(now // 15) if state.usage_view == "details" else None
+            sig = (tuple(state.profiles), state.cursor, frozenset(state.checked), state.sort_by_usage, state.usage_view,
+                   _instances.get(app), _app_versions.get(app), _menu_usage, state.status, app.key, terminal, timers,
+                   session.status if state.afk_active else None)
+        if sig != last_sig:
+            _draw(render_afk(state, terminal, now=now) if state.afk_open else render(state, terminal))
+            last_sig = sig
+        try:
+            key = getkey(wait=False)
+            if not key:
+                time.sleep(0.05)
+                continue
+        except KeyboardInterrupt:
+            if state.afk_active:
+                state.afk_session.stop.set()
+                state.afk_open = True
+                continue
+            return
+        _hide_cursor()
+        if not _dispatch(key, state):
+            return
+        last_sig = None  # a modal action may have scrolled the screen
 
 
 def _recover_interrupted() -> bool:

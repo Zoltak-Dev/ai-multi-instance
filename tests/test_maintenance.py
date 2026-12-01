@@ -15,6 +15,7 @@ from pathlib import Path
 from threading import Event
 from unittest import mock
 
+import afk
 import engine
 import main
 import usage
@@ -263,6 +264,362 @@ class MaintenanceTests(unittest.TestCase):
             self.assertEqual(launch.call_args_list, [mock.call(exe), mock.call(exe)])
         self.assertEqual(close.call_args_list, [mock.call(wait=20, confirm_restart=None)] * 2)
         redundant_scan.assert_not_called()
+
+    def test_codex_afk_rejects_a_chat_without_a_goal_before_opening_desktop(self) -> None:
+        with (mock.patch.object(afk, "desktop_goal", return_value=None),
+              mock.patch.object(engine, "find_app_exe") as desktop,
+              mock.patch.object(usage, "fetch_all") as quota):
+            with self.assertRaisesRegex(RuntimeError, "No /goal found"):
+                afk.run_desktop_goal("chat", mock.Mock())
+        desktop.assert_not_called()
+        quota.assert_not_called()
+
+    def test_codex_afk_confirms_resume_once_and_respects_a_manual_pause(self) -> None:
+        previous = ("goal", "paused", 1)
+        report = mock.Mock()
+        phase = mock.Mock()
+        with (mock.patch.object(engine, "default_slot_pids", return_value=[123]),
+              mock.patch.object(afk, "_desktop_title", return_value="Chat"),
+              mock.patch.object(afk, "desktop_goal", side_effect=[
+                  previous, previous, ("goal", "active", 2), ("goal", "paused", 3),
+              ]),
+              mock.patch.object(afk, "_click_desktop_resume", side_effect=["invoked", "confirmed"]) as click,
+              mock.patch.object(afk.time, "sleep")):
+            result = afk._watch_desktop_goal("chat", previous, report, mock.Mock(), phase=phase)
+
+        self.assertEqual(result, "Goal paused in Codex Desktop.")
+        self.assertEqual(click.call_args_list, [
+            mock.call([123], confirmation_only=False, title="Chat", thread_id="chat"),
+            mock.call([123], confirmation_only=True, title="Chat", thread_id="chat"),
+        ])
+        report.assert_called_once_with("Goal resumed in Codex Desktop.")
+        phase.assert_called_with("Goal active in Codex Desktop")
+
+    def test_codex_afk_desktop_reopens_chat_and_clicks_resume_after_switch(self) -> None:
+        home = self.root / "main-home"
+        auth = home / "auth.json"
+        self._codex_auth_fixture(auth, "personal", "test")
+        codex_profiles = self.root / engine.CODEX.profiles_dirname
+        next_auth = self._codex_auth_fixture(codex_profiles / "Work" / ".codex" / "auth.json", "work", "test")
+        with closing(sqlite3.connect(home / "goals_1.sqlite")) as db:
+            db.execute("CREATE TABLE thread_goals (thread_id TEXT, goal_id TEXT, status TEXT, updated_at_ms INTEGER)")
+            db.execute("INSERT INTO thread_goals VALUES ('chat', 'goal', 'paused', 1)")
+            db.commit()
+
+            def resume(pids, *, confirmation_only, title, thread_id):
+                self.assertEqual(pids, [123])
+                self.assertFalse(confirmation_only)
+                self.assertEqual(title, "Chat")
+                self.assertEqual(thread_id, "chat")
+                self.assertEqual(auth.read_bytes(), next_auth)
+                db.execute("UPDATE thread_goals SET status = 'complete', updated_at_ms = 2")
+                db.commit()
+                return "invoked"
+
+            with (mock.patch.object(engine, "_current", engine.CLAUDE),
+                  mock.patch.object(engine, "PROJECT_DIR", self.root),
+                  mock.patch.object(engine, "codex_main_home", return_value=home),
+                  mock.patch.object(engine, "find_app_exe", return_value=self.root / "ChatGPT.exe"),
+                  mock.patch.object(engine, "running_instances", return_value=({}, [123])),
+                  mock.patch.object(engine, "close_default_slot", return_value=1),
+                  mock.patch.object(usage, "fetch_all", return_value=[
+                      usage.ProfileUsage("Work", ok=True, rows=[("5h", 0, "")]),
+                  ]),
+                  mock.patch.object(engine, "launch_default_slot") as launch,
+                  mock.patch.object(afk, "_desktop_title", return_value="Chat"),
+                  mock.patch.object(afk, "_click_desktop_resume", side_effect=resume) as click,
+                  mock.patch.object(afk.time, "sleep")):
+                result = afk.run_desktop_goal("chat", mock.Mock(), test_switch=True)
+
+        self.assertEqual(result, "Goal completed.")
+        launch.assert_called_once_with(self.root / "ChatGPT.exe", codex_chat="chat")
+        click.assert_called_once()
+
+    def test_codex_afk_prioritizes_verified_quota_and_waits_for_reset(self) -> None:
+        identities = [(name, "workspace") for name in ("empty", "weekly", "partial", "first", "best")]
+        accounts = [afk._Account(name, identity, (name, self.root / name)) for identity in identities
+                    for name in (identity[0],)]
+        reset = "2026-11-28T08:00:00+00:00"
+        now = usage.datetime.fromisoformat(reset).timestamp() - 20
+
+        def quota(name, five, weekly, *, limited=False):
+            return usage.ProfileUsage(name, ok=True, rows=[("5h", five, reset), ("7d", weekly, reset)],
+                                      rate_limited=limited)
+
+        initial = [quota("empty", 100, 0), quota("weekly", 0, 100), quota("partial", 10, 0),
+                   quota("first", 0, 90), quota("best", 0, 10)]
+        report = mock.Mock()
+        check = mock.Mock()
+        rotation = afk._Rotation(500, report)
+        with (mock.patch.object(engine, "running_instances", return_value=({}, [])),
+              mock.patch.object(afk, "_accounts", return_value=accounts),
+              mock.patch.object(afk.time, "time", return_value=now) as wall,
+              mock.patch.object(afk.time, "monotonic", return_value=0) as clock,
+              mock.patch.object(usage, "fetch_all", side_effect=[
+                  [quota(name, 100, 100) for name, _ in identities], initial,
+              ]) as fetch,
+              mock.patch.object(afk.time, "sleep") as wait):
+            def advance(seconds):
+                clock.return_value += seconds
+                wall.return_value += seconds
+
+            wait.side_effect = advance
+            account, _ = rotation.select(check=check)
+
+        wait.assert_called_once_with(20)
+        self.assertEqual(fetch.call_count, 2)
+        self.assertEqual(account.name, "best")
+        self.assertIn("20s", report.call_args.args[0])
+
+    def test_codex_afk_desktop_budget_stops_after_the_last_account_finishes_its_window(self) -> None:
+        home = self.root / ".codex"
+        auth = home / "auth.json"
+        self._codex_auth_fixture(auth, "personal", "test")
+        codex_profiles = self.root / engine.CODEX.profiles_dirname
+        self._codex_auth_fixture(codex_profiles / "Work" / ".codex" / "auth.json", "work", "test")
+        self._codex_auth_fixture(codex_profiles / "Third" / ".codex" / "auth.json", "third", "test")
+        reports = []
+        chosen = []
+        progress = []
+        stop = Event()
+        goal = ("goal", "paused", 1)
+
+        def snapshot(name, five, weekly):
+            return usage.ProfileUsage(name, ok=True, rows=[("5h", five, ""), ("7d", weekly, "")])
+
+        def fetch(targets, app, *, check):
+            check()
+            if len(targets) == 1:
+                return [snapshot(targets[0][0], 45 if len(chosen) == 1 else 100, 100)]
+            return [snapshot(name, 0, {"Main instance": 1, "Work": 2, "Third": 3,
+                                      "Original main account": 100}[name]) for name, _ in targets]
+
+        def watch(thread, previous, report, sample, **options):
+            nonlocal goal
+            self.assertEqual(thread, "chat")
+            self.assertIs(options["stop"], stop)
+            self.assertIsNone(sample())
+            chosen.append(engine._codex_auth(auth)[1][0])
+            goal = ("goal", "usage_limited", goal[2] + 1)
+            return afk._USAGE_LIMIT
+
+        with (mock.patch.object(engine, "_current", engine.CODEX),
+              mock.patch.object(engine, "PROJECT_DIR", self.root),
+              mock.patch.object(engine, "codex_main_home", return_value=home),
+              mock.patch.object(engine, "find_app_exe", return_value=self.root / "ChatGPT.exe"),
+              mock.patch.object(engine, "running_instances", return_value=({}, [])),
+              mock.patch.object(engine, "launch_default_slot") as launch,
+              mock.patch.object(afk, "desktop_goal", side_effect=lambda _: goal),
+              mock.patch.object(afk, "_watch_desktop_goal", side_effect=watch),
+              mock.patch.object(usage, "fetch_all", side_effect=fetch)):
+            outcome = afk.run_desktop_goal("chat", reports.append, budget=50, progress=progress.append, stop=stop)
+
+        self.assertEqual(chosen, ["personal", "work"])
+        self.assertEqual(launch.call_count, 2)
+        self.assertIn("145% of 50%", outcome)
+        self.assertEqual((progress[-1].account, progress[-1].switches, progress[-1].spent), ("Work", 1, 145))
+
+    def test_afk_dashboard_keeps_the_run_when_returning_to_the_menu(self) -> None:
+        state = main.State()
+        ready = Event()
+
+        def run(thread_id, report, *, budget, progress, stop):
+            self.assertEqual(thread_id, afk.chat_id(afk.CHAT_LINK_EXAMPLE))
+            self.assertEqual(budget, 500)
+            progress(afk.Progress(account="Backup", switches=2, spent=125))
+            report("Goal resumed in Codex Desktop.")
+            ready.set()
+            if stop.wait(5):
+                raise afk.Stopped
+            return "Timed out"
+
+        with (mock.patch.object(engine, "_current", engine.CODEX),
+              mock.patch.object(engine, "PROJECT_DIR", self.root),
+              mock.patch.object(main, "ask", return_value=afk.CHAT_LINK_EXAMPLE),
+              mock.patch("builtins.input", return_value="500%"),
+              mock.patch.object(main, "_draw"), mock.patch.object(main, "_full_clear"),
+              mock.patch.object(main, "_show_cursor"), mock.patch.object(main, "_hide_cursor"),
+              mock.patch.object(afk, "desktop_goal", return_value=("goal", "paused", 1)),
+              mock.patch.object(afk, "run_desktop_goal", side_effect=run) as worker):
+            main._dispatch("a", state)
+            self.assertTrue(state.afk_open)
+            main._dispatch("ENTER", state)
+            session = state.afk_session
+            try:
+                self.assertTrue(ready.wait(2))
+                main._poll_afk(state)
+                main._dispatch("ESC", state)
+                self.assertFalse(state.afk_open)
+                self.assertTrue(state.afk_active)
+                menu = main._SGR.sub("", "\n".join(main.render(state, (80, 24))))
+                self.assertIn("● AFK running", menu)
+                self.assertIn("A  Codex AFK", menu)
+                self.assertIn("R Refresh selected", menu)
+                main._dispatch("c", state)
+                self.assertIs(engine.current_app(), engine.CLAUDE)
+                main._dispatch("a", state)
+                self.assertIs(state.afk_session, session)
+                dashboard = main._SGR.sub("", "\n".join(main.render_afk(state, (80, 24), now=session.started + 2)))
+                self.assertIn("Account    Backup", dashboard)
+                self.assertIn("Switches   2", dashboard)
+                self.assertIn("125% / 500%", dashboard)
+                self.assertIn("Elapsed    00:00:02", dashboard)
+                later = main._SGR.sub("", "\n".join(main.render_afk(state, (80, 24), now=session.started + 3)))
+                self.assertIn("Elapsed    00:00:03", later)
+                main._dispatch("ESC", state)
+                main._dispatch("s", state)
+                self.assertTrue(state.afk_open)
+                self.assertEqual(session.result.result(timeout=2), "AFK stopped.")
+                main._poll_afk(state)
+                self.assertFalse(state.afk_active)
+                ended = main.render_afk(state, (80, 24), now=session.started + 5)
+                self.assertEqual(ended, main.render_afk(state, (80, 24), now=session.started + 10))
+            finally:
+                session.stop.set()
+        worker.assert_called_once()
+
+    def test_afk_menu_checks_for_a_goal_before_asking_for_budget(self) -> None:
+        state = main.State()
+        with (mock.patch.object(main, "ask", side_effect=[afk.CHAT_LINK_EXAMPLE, ""]),
+              mock.patch("builtins.input") as budget,
+              mock.patch.object(main, "_draw"), mock.patch.object(main, "_full_clear"),
+              mock.patch.object(main, "_show_cursor"), mock.patch.object(main, "_hide_cursor"),
+              mock.patch.object(main.sys, "stdout", new_callable=StringIO) as output,
+              mock.patch.object(afk, "desktop_goal", return_value=None),
+              mock.patch.object(afk, "run_desktop_goal") as worker):
+            main._start_codex_afk(state)
+        budget.assert_not_called()
+        worker.assert_not_called()
+        self.assertIsNone(state.afk_session)
+        self.assertIn("No /goal found", output.getvalue())
+
+    def test_afk_dashboard_repaints_while_waiting_without_input(self) -> None:
+        state = main.State()
+        state.afk_open = True
+        state.afk_session = main.AfkSession("chat", 500)
+        started = state.afk_session.started = 100
+        state.afk_session.progress = afk.Progress(retry_at=started + 30)
+        state.usage_view = "compact"
+        clock = mock.Mock(return_value=started)
+
+        def ready(_app, _first_scan, first_main_usage):
+            if first_main_usage is not None:
+                first_main_usage.set()
+
+        def advance(_interval):
+            clock.return_value += 1
+
+        with (mock.patch.object(main, "State", return_value=state),
+              mock.patch.object(engine, "check_update", return_value=None),
+              mock.patch.object(main, "_version_probe"),
+              mock.patch.object(main, "_usage_probe", side_effect=ready),
+              mock.patch.object(main, "_running_probe"),
+              mock.patch.object(main, "_show_launch_milestone"),
+              mock.patch.object(main, "_full_clear"), mock.patch.object(main, "_hide_cursor"),
+              mock.patch.object(main.time, "monotonic", clock),
+              mock.patch.object(main.time, "sleep", side_effect=advance),
+              mock.patch.object(main, "getkey", side_effect=("", "", "0")) as key,
+              mock.patch.object(main, "_dispatch", return_value=False),
+              mock.patch.object(main, "_draw") as draw):
+            main.loop()
+
+        self.assertEqual(draw.call_count, 3)
+        self.assertEqual(key.call_args_list, [mock.call(wait=False)] * 3)
+        for elapsed, call in enumerate(draw.call_args_list):
+            screen = "\n".join(call.args[0])
+            self.assertIn(f"00:00:{elapsed:02}", screen)
+            self.assertIn(f"00:00:{30 - elapsed:02}", screen)
+
+    def test_afk_keeps_console_polling_without_key_input(self) -> None:
+        kernel = mock.Mock()
+        kernel.PeekConsoleInputW.return_value = True
+        with (mock.patch.object(main.windll, "kernel32", kernel),
+              mock.patch.object(main.msvcrt, "get_osfhandle", return_value=42),
+              mock.patch.object(main.msvcrt, "getwch") as blocking_read):
+            self.assertEqual(main.getkey(wait=False), "")
+        kernel.ReadConsoleInputW.assert_not_called()
+        blocking_read.assert_not_called()
+
+    def test_afk_cancels_during_a_slow_quota_request(self) -> None:
+        stop, entered, release = Event(), Event(), Event()
+
+        def slow_fetch(*_):
+            entered.set()
+            release.wait(3)
+            return usage.ProfileUsage("Slow account")
+
+        rotation = afk._Rotation(None, mock.Mock(), stop=stop)
+        with (mock.patch.object(usage, "_fetch_codex", side_effect=slow_fetch),
+              main.ThreadPoolExecutor(max_workers=1) as pool):
+            result = pool.submit(rotation.fetch, [("Slow account", self.root)])
+            try:
+                self.assertTrue(entered.wait(1))
+                stop.set()
+                with self.assertRaises(afk.Stopped):
+                    result.result(timeout=1)
+            finally:
+                release.set()
+
+    def test_afk_restores_console_input_mode_after_leaving_the_loop(self) -> None:
+        kernel = mock.Mock()
+
+        def read_mode(_handle, mode):
+            mode._obj.value = 0xC7
+            return True
+
+        kernel.GetConsoleMode.side_effect = read_mode
+        with (mock.patch.object(main.windll, "kernel32", kernel),
+              mock.patch.object(main.msvcrt, "get_osfhandle", return_value=42)):
+            with self.assertRaisesRegex(RuntimeError, "exit"):
+                with main._afk_console_input():
+                    self.assertEqual(kernel.SetConsoleMode.call_args.args[1], 0x87)
+                    raise RuntimeError("exit")
+        self.assertEqual([call.args[1] for call in kernel.SetConsoleMode.call_args_list], [0x87, 0xC7])
+
+    def test_codex_afk_counts_usage_across_resets_without_charging_existing_use(self) -> None:
+        identity = ("current", "workspace")
+        account = afk._Account(None, identity, ("Main instance", self.root))
+        reset = "2026-11-28T08:00:00+00:00"
+        next_reset = "2026-11-28T13:00:00+00:00"
+        boundary = usage.datetime.fromisoformat(reset).timestamp()
+
+        def quota(used, end):
+            return usage.ProfileUsage("Main instance", ok=True, rows=[("5h", used, end)])
+
+        rotation = afk._Rotation(50, mock.Mock())
+        with (mock.patch.object(afk, "_main_identity", return_value=identity),
+              mock.patch.object(afk.time, "time", return_value=boundary - 180) as wall,
+              mock.patch.object(afk.time, "monotonic", return_value=0) as clock,
+              mock.patch.object(usage, "fetch_all", side_effect=[
+                  [quota(90, reset)], [quota(87, reset)], [quota(5, next_reset)], [quota(20, next_reset)],
+              ])):
+            sample = rotation.track(account, quota(60, reset))
+            for elapsed in (60, 120, 180):
+                clock.return_value = elapsed
+                wall.return_value = boundary - 180 + elapsed
+                sample()
+            self.assertEqual(rotation.spent, 35)
+            self.assertIsNone(rotation.budget_reached())
+            sample(True)
+
+        self.assertEqual(rotation.spent, 50)
+        self.assertIn("50% of 50%", rotation.budget_reached())
+
+    def test_codex_afk_tracks_quota_after_the_initial_check_fails(self) -> None:
+        identity = ("current", "workspace")
+        account = afk._Account(None, identity, ("Main instance", self.root))
+        snapshots = [usage.ProfileUsage("Main instance", ok=True, rows=[("5h", used, "")])
+                     for used in (45, 100)]
+        rotation = afk._Rotation(50, mock.Mock())
+        with (mock.patch.object(afk, "_main_identity", return_value=identity),
+              mock.patch.object(afk.time, "monotonic", return_value=0) as clock,
+              mock.patch.object(usage, "fetch_all", side_effect=[[item] for item in snapshots])):
+            sample = rotation.track(account, usage.ProfileUsage("Main instance"))
+            clock.return_value = 60
+            sample()
+            self.assertEqual(rotation.spent, 0)
+            sample(True)
+        self.assertEqual(rotation.spent, 55)
 
     def test_codex_sign_in_can_cancel_without_changing_saved_auth(self) -> None:
         exe = self.root / "app" / "ChatGPT.exe"
@@ -909,7 +1266,7 @@ class MaintenanceTests(unittest.TestCase):
                 state.refresh()
                 state.cursor = 1
                 profile_actions = next(line for line in main.render(state) if "Create shortcut" in line)
-                self.assertEqual(manager_actions.index("Usage"), profile_actions.index("Usage"))
+                self.assertEqual(manager_actions.index("Donate"), profile_actions.index("Donate"))
                 main._dispatch("5", state)
                 self.assertIn("Created shortcut for Work", state.status)
                 link = self.root / engine.shortcut_filename("Work")
@@ -1243,194 +1600,155 @@ assert started.wait(3)
                 self.assertTrue(request.has_header(name))
                 self.assertFalse(redirected.has_header(name))
 
-    def test_usage_reload_shows_main_profile_and_percentage_remaining(self) -> None:
-        state = main.State()
-        state.profiles = ["Work account", "Personal account"]
-
-        def fetch(targets, app):
-            self.assertEqual(app, "codex")
-            return [usage.ProfileUsage(name, ok=True, account="test@example.com",
-                                       rows=[("5h", 100, ""), ("7d", 20, "")])
-                    for name, _ in targets]
-
-        home = self.root / ".codex"
-        with (mock.patch.object(engine, "_current", engine.CODEX),
-              mock.patch.object(engine, "codex_main_home", return_value=home),
-              mock.patch.object(engine, "main_codex_profile",
-                                side_effect=[name for name in state.profiles for _ in range(2)]),
-              mock.patch.object(main, "_menu_usage", {}),
-              mock.patch.object(main.time, "monotonic", side_effect=[10, 20]),
-              mock.patch.object(usage, "fetch_all", side_effect=fetch) as load,
-              mock.patch.object(main, "getkey", side_effect=["r", "ENTER"]),
-              mock.patch.object(main, "ask") as ask,
-              mock.patch.object(main, "_draw") as draw):
-            main.action_usage(state)
-            app = engine.CODEX
-            key = (app, "Personal account")
-            self.assertEqual(main._menu_usage[key][0], 20)
-            self.assertEqual(main._menu_usage[key][1].name, "Main instance · Personal account")
-            main._publish_usage(app, self.root, None,
-                                {"Personal account": usage.ProfileUsage("Stale")}, 15)
-            self.assertEqual(main._menu_usage[key][1].rows[0], ("5h", 100, ""))
-
-        ask.assert_not_called()
-        self.assertEqual(load.call_count, 2)
-        self.assertEqual(load.call_args_list[0].args[0], [
-            ("Main instance · Work account", home.parent),
-            ("Personal account", engine.PROFILES_DIR / "Personal account"),
-        ])
-        self.assertEqual(load.call_args_list[1].args[0], [
-            ("Main instance · Personal account", home.parent),
-            ("Work account", engine.PROFILES_DIR / "Work account"),
-        ])
-        rendered = "\n".join(draw.call_args.args[0])
-        self.assertIn("Main instance · Personal account", rendered)
-        self.assertIn(f"{main.RED}  0%{main.RESET} left", rendered)
-        self.assertIn(f"{main.GREEN} 80%{main.RESET} left", rendered)
-        self.assertIn(f"{main.GREY}·{main.RESET}", rendered)
-        self.assertIn("\n  5h ", rendered)
-        self.assertIn("\n  7d ", rendered)
-
-    def test_usage_can_be_left_while_request_is_pending_in_both_apps(self) -> None:
-        for app in (engine.CLAUDE, engine.CODEX):
-            state = main.State()
-            state.profiles = ["Work"]
-            started, release, finished = Event(), Event(), Event()
-            target = ("Work", self.profiles / "Work")
-            cached = usage.ProfileUsage("Work", ok=True, rows=[("5h", 25, "")])
-
-            def fetch(targets, app_key):
-                started.set()
-                try:
-                    release.wait(2)
-                    return [usage.ProfileUsage("Work", ok=True, rows=[("5h", 5, "")])]
-                finally:
-                    finished.set()
-
-            with (self.subTest(app=app.key),
-                  mock.patch.object(engine, "_current", app),
-                  mock.patch.object(engine, "main_codex_profile", return_value=None),
-                  mock.patch.object(main, "_usage_targets", return_value={"Work": target}),
-                  mock.patch.object(main, "_menu_usage", {(app, "Work"): (0, cached)}),
-                  mock.patch.object(usage, "fetch_all", side_effect=fetch) as load,
-                  mock.patch.object(main.msvcrt, "kbhit", side_effect=started.is_set),
-                  mock.patch.object(main, "getkey", return_value="ESC"),
-                  mock.patch.object(main, "_draw") as draw):
-                try:
-                    main.action_usage(state)
-                    self.assertFalse(finished.is_set())
-                    draw.assert_called_once()
-                    frame = "\n".join(draw.call_args.args[0])
-                    self.assertIn("fetching…", frame)
-                    self.assertNotIn("%", frame)
-                    load.assert_called_once_with([target], app.key)
-                finally:
-                    release.set()
-                    self.assertTrue(finished.wait(3))
-
-    def test_usage_reports_live_request_errors_without_cached_quotas(self) -> None:
-        for app in (engine.CLAUDE, engine.CODEX):
-            state = main.State()
-            state.profiles = ["Work"]
-            target = ("Work", self.profiles / "Work")
-            cached = usage.ProfileUsage("Work", ok=True, rows=[("5h", 25, "")])
-            offline = usage.ProfileUsage("Work", error="network unavailable", temporary_error=True)
-            with (self.subTest(app=app.key),
-                  mock.patch.object(engine, "_current", app),
-                  mock.patch.object(engine, "main_codex_profile", return_value=None),
-                  mock.patch.object(main, "_usage_targets", return_value={"Work": target}),
-                  mock.patch.object(main, "_menu_usage", {(app, "Work"): (0, cached)}),
-                  mock.patch.object(usage, "fetch_all", return_value=[offline]) as load,
-                  mock.patch.object(main.msvcrt, "kbhit", return_value=False),
-                  mock.patch.object(main, "getkey", return_value="ENTER"),
-                  mock.patch.object(main, "_draw") as draw):
-                main.action_usage(state)
-                self.assertEqual(draw.call_count, 2)
-                self.assertIn("fetching…", "\n".join(draw.call_args_list[0].args[0]))
-                frame = "\n".join(draw.call_args.args[0])
-                self.assertIn("network unavailable", frame)
-                self.assertNotIn("%", frame)
-                load.assert_called_once_with([target], app.key)
-
-    def test_usage_and_main_share_quota_order_after_reload(self) -> None:
+    def test_menu_cycles_all_usage_views_without_opening_another_screen(self) -> None:
         app = engine.CODEX
         state = main.State()
-        state.profiles = ["Alpha", "Beta", "Work"]
-        state.sort_by_usage = True
-        quotas = iter([{"Alpha": 80, "Beta": 20}, {"Alpha": 10, "Beta": 90}])
-
-        def fetch(targets, _app):
-            used = next(quotas)
-            return [usage.ProfileUsage(name, ok=True, rows=[("5h", used.get(name, 50), "")])
-                    for name, _ in targets]
-
+        path = self.profiles / "Work"
+        result = usage.ProfileUsage("Work", ok=True, account="account@example.com",
+                                    rows=[("5h", 2, "five-hours"), ("7d", 0, "week")])
         with (mock.patch.object(engine, "_current", app),
-              mock.patch.object(engine, "main_codex_profile", return_value="Work"),
+              mock.patch.object(engine, "list_profiles", return_value=[path]),
               mock.patch.object(engine, "shared_codex_history", return_value=True),
               mock.patch.object(main, "_instances", {app: (frozenset(), True, "Work")}),
-              mock.patch.object(main, "_menu_usage", {}),
-              mock.patch.object(main, "_draw"),
-              mock.patch.object(main, "getkey", side_effect=["r", "ENTER"]),
-              mock.patch.object(usage, "fetch_all", side_effect=fetch),
-              mock.patch.object(main, "render_usage", wraps=main.render_usage) as render_usage):
-            main.action_usage(state)
-            main_screen = "\n".join(main.render(state))
-
-        self.assertEqual([[item.name for item in call.args[0]] for call in render_usage.call_args_list],
-                         [["Main instance · Work", "Beta", "Alpha"],
-                          ["Main instance · Work", "Alpha", "Beta"]])
-        self.assertLess(main_screen.index("Main instance"), main_screen.index("Alpha"))
-        self.assertLess(main_screen.index("Alpha"), main_screen.index("Beta"))
-        self.assertEqual(main_screen.count("Work"), 1)
-
-    def test_sort_is_shared_and_saved_from_usage_and_main(self) -> None:
-        engine.STATE_FILE.write_text('{"launch_count": 42}', encoding="utf-8")
-        state = main.State()
-        self.assertFalse(state.sort_by_usage)
-        state.profiles = ["Alpha", "Beta"]
-        results = [
-            usage.ProfileUsage("Main instance", ok=True),
-            usage.ProfileUsage("Alpha", ok=True, rows=[("5h", 80, "")]),
-            usage.ProfileUsage("Beta", ok=True, rows=[("5h", 20, "")]),
-        ]
-        with (mock.patch.object(engine, "default_slot_dir", return_value=self.root),
-              mock.patch.object(engine, "list_profiles", return_value=[self.root / name for name in state.profiles]),
-              mock.patch.object(main, "_menu_usage", {}),
-              mock.patch.object(main, "_draw") as draw,
-              mock.patch.object(main, "_full_clear"),
-              mock.patch.object(main, "getkey", side_effect=["t", "t", "t", "ENTER"]),
-              mock.patch.object(usage, "fetch_all", return_value=results) as fetch):
+              mock.patch.object(main, "_menu_usage", {(app, "Work"): (0, result)}),
+              mock.patch.object(usage, "humanize_reset", side_effect={"five-hours": "in 43m", "week": "in 2d 6h"}.get),
+              mock.patch.object(usage, "fetch_all") as fetch,
+              mock.patch.object(main, "_full_clear") as clear):
+            state.refresh()
+            compact = "\n".join(main.render(state, (100, 24)))
             main._dispatch("8", state)
-            main_screen = "\n".join(main.render(state))
-            reopened = main.State()
-            self.assertTrue(reopened.sort_by_usage)
-            main._dispatch("t", reopened)
-            self.assertFalse(main.State().sort_by_usage)
+            details = "\n".join(main.render(state, (100, 24)))
+            self.assertEqual(main.State().usage_view, "details")
+            main._dispatch("8", state)
+            hidden = "\n".join(main.render(state, (100, 24)))
+            main._dispatch("8", state)
+            self.assertEqual("\n".join(main.render(state, (100, 24))), compact)
 
-        fetch.assert_called_once()
-        self.assertEqual(draw.call_count, 5)
-        for call, sort_by_usage in zip(draw.call_args_list[1:], (False, True, False, True)):
-            frame = "\n".join(call.args[0])
-            self.assertIn(f"Sort ({'quota' if sort_by_usage else 'name'})", frame)
-            first, second = ("Beta", "Alpha") if sort_by_usage else ("Alpha", "Beta")
-            self.assertLess(frame.index("Main instance"), frame.index(first))
-            self.assertLess(frame.index(first), frame.index(second))
-        self.assertTrue(state.sort_by_usage)
-        self.assertLess(main_screen.index("Beta"), main_screen.index("Alpha"))
-        self.assertIn("T Sort (quota)", main_screen)
-        self.assertEqual(json.loads(engine.STATE_FILE.read_text(encoding="utf-8")),
-                         {"launch_count": 42, "sort_by_usage": False})
+        self.assertIn("Usage · Compact", compact)
+        self.assertIn("98%", compact)
+        self.assertIn("(7d)", compact)
+        self.assertNotIn("43m", compact)
+        self.assertNotIn("account@example.com", compact)
+        self.assertIn("Usage · Details", details)
+        self.assertIn("✓  98%", main._SGR.sub("", details))
+        self.assertIn("(43m)", details)
+        self.assertIn("(2d 6h)", details)
+        self.assertNotIn("(5h,", details)
+        self.assertNotIn("(7d,", details)
+        self.assertEqual(details.count("account@example.com"), 1)
+        profile = next(line for line in details.splitlines() if "account@example.com" in line)
+        self.assertEqual(main._SGR.sub("", profile).count("·"), 1)
+        self.assertIn(f"{main.GREY} · account@example.com{main.RESET}", profile)
+        self.assertIn("Usage · Hidden", hidden)
+        self.assertNotIn("98%", hidden)
+        self.assertNotIn("account@example.com", hidden)
+        for frame in (compact, details, hidden):
+            profile = next(line for line in frame.splitlines() if "Main instance" in line)
+            self.assertIn(f"{main.GREEN}✓{main.RESET}", profile)
+        fetch.assert_not_called()
+        clear.assert_not_called()
 
-    def test_usage_and_donation_menu_keys(self) -> None:
+    def test_menu_aligns_compact_quotas_and_keeps_single_spacing_in_details(self) -> None:
+        app = engine.CODEX
         state = main.State()
-        with (mock.patch.object(main, "action_usage") as show_usage,
-              mock.patch.object(main, "_full_clear"),
+        state.profiles = ["Short", "Long", "Weekly only"]
+        quotas = {
+            "Short": [("5h", 100, "short"), ("7d", 0, "long")],
+            "Long": [("5h", 0, "middle"), ("7d", 100, "short")],
+            "Weekly only": [("7d", 8, "middle")],
+        }
+        cache = {(app, name): (0, usage.ProfileUsage(name, ok=True, rows=rows)) for name, rows in quotas.items()}
+        with (mock.patch.object(engine, "_current", app),
+              mock.patch.object(main, "_menu_usage", cache),
+              mock.patch.object(usage, "humanize_reset", side_effect={
+                  "short": "in 9m", "middle": "in 4h 58m", "long": "in 5d 4h 9m",
+              }.get)):
+            for view, width in (("compact", 80), ("details", 80), ("details", 52)):
+                with self.subTest(view=view, width=width):
+                    state.usage_view = view
+                    lines = [main._SGR.sub("", line) for line in main.render(state, (width, 24)) if "%" in line]
+                    positions = [tuple(i for i, char in enumerate(line) if char == "%") for line in lines]
+                    self.assertEqual(len(positions), 3)
+                    if view == "compact":
+                        self.assertEqual(positions[0], positions[1])
+                        self.assertEqual(positions[2], positions[0][1:])
+                    else:
+                        self.assertTrue(any("(9m) 100%" in line for line in lines))
+                        self.assertTrue(any("(4h 58m) 0%" in line for line in lines))
+
+    def test_detailed_usage_keeps_the_selected_account_visible_on_a_short_console(self) -> None:
+        app = engine.current_app()
+        state = main.State()
+        state.profiles = [f"Account {i}" for i in range(9)]
+        state.cursor = 9
+        state.usage_view = "details"
+        result = usage.ProfileUsage("Account", ok=True, account="a.long.account.name@example.com",
+                                    rows=[("5h", 2, "reset"), ("7d", 0, "reset"), ("Fable", 53, "reset")])
+        cache = {(app, name): (0, result) for name in state.profiles}
+        with (mock.patch.object(main, "_menu_usage", cache),
+              mock.patch.object(usage, "humanize_reset", return_value="in 2h 34m")):
+            frame = main.render(state, (64, 24))
+        plain = [main._SGR.sub("", line) for line in frame]
+        selected = next(index for index, line in enumerate(plain) if "▸" in line)
+        self.assertIn("Account 8", plain[selected])
+        self.assertIn("a.long.account.name@example.com", "\n".join(plain[selected:]))
+        self.assertIn("(Fable, 2h 34m)", "\n".join(plain[selected:]))
+        self.assertLessEqual(len(plain), 24)
+        self.assertLess(max(map(len, plain)), 64)
+
+    def test_menu_shows_login_actions_in_every_usage_view(self) -> None:
+        app = engine.CODEX
+        state = main.State()
+        state.profiles = ["Expired", "Offline"]
+        results = {
+            (app, None): (0, usage.ProfileUsage("Main instance", login_issue="Signed out")),
+            (app, "Expired"): (0, usage.ProfileUsage("Expired", login_issue="Session expired")),
+            (app, "Offline"): (0, usage.ProfileUsage("Offline", error="network unavailable")),
+        }
+        with (mock.patch.object(engine, "_current", app),
+              mock.patch.object(engine, "shared_codex_history", return_value=True),
+              mock.patch.object(main, "_instances", {app: main._EMPTY_INSTANCES}),
+              mock.patch.object(main, "_menu_usage", results)):
+            for view in engine.USAGE_VIEWS:
+                with self.subTest(view=view):
+                    state.usage_view = view
+                    rendered = [main._SGR.sub("", line) for line in main.render(state, (80, 24))]
+                    main_row = next(line for line in rendered if "Main instance" in line)
+                    expired = next(line for line in rendered if "Expired" in line)
+                    offline = next(line for line in rendered if "Offline" in line)
+                    self.assertIn("✓  Signed out  · Sign in in the app", main_row)
+                    self.assertIn("✓  Session expired  · 2 Sign in", expired)
+                    self.assertIn("✓", offline)
+                    self.assertNotIn("Sign in", offline)
+                    self.assertEqual("network unavailable" in offline, view == "details")
+
+    def test_refresh_all_updates_inline_quotas_for_the_current_app(self) -> None:
+        app = engine.CODEX
+        state = main.State()
+        state.profiles = ["Shared", "Backup"]
+        targets = [("Main instance · Shared", self.root), ("Backup", self.profiles / "Backup")]
+        results = [usage.ProfileUsage(name, ok=True, rows=[("5h", 2, "")]) for name, _ in targets]
+        with (mock.patch.object(engine, "_current", app),
+              mock.patch.object(engine, "main_codex_profile", return_value="Shared"),
+              mock.patch.object(engine, "codex_main_home", return_value=self.root / ".codex"),
+              mock.patch.object(engine, "list_profiles", return_value=[self.profiles / name for name in state.profiles]),
+              mock.patch.object(main, "_menu_usage", {}),
+              mock.patch.object(usage, "fetch_all", return_value=results) as fetch):
+            main._dispatch("b", state)
+            state.refreshing[1].result(timeout=3)
+            main._poll_usage_refresh(state)
+            self.assertEqual(main._menu_usage[(app, "Shared")][1], results[0])
+            self.assertEqual(main._menu_usage[(app, "Backup")][1], results[1])
+            self.assertIn("2/2", state.status)
+        fetch.assert_called_once_with(targets, app.key)
+
+    def test_donation_menu_key(self) -> None:
+        state = main.State()
+        with (mock.patch.object(main, "_full_clear"),
               mock.patch.object(main, "_draw") as draw,
               mock.patch.object(main, "getkey", side_effect=["l", "k", "ENTER"]),
               mock.patch.object(main.subprocess, "run") as copy_address,
               mock.patch.object(main.os, "startfile") as open_url):
-            self.assertTrue(main._dispatch("8", state))
-            show_usage.assert_called_once_with(state)
             self.assertTrue(main._dispatch("9", state))
         donation = "\n".join(draw.call_args.args[0])
         self.assertIn("LXFPr2dZj9ymAF7VbggkCXth8nmac36wbE", donation)
@@ -1453,16 +1771,26 @@ assert started.wait(3)
               mock.patch.object(main, "_app_versions", {app: "26.1111.2228.0"}),
               mock.patch.object(main, "_menu_usage", results),
               mock.patch.object(main, "_instances", {app: (running, True, "Work account")})):
-            lines = main.render(state)
+            lines = main.render(state, (80, 24))
+            separator = lines.index(f"  {main.GREY}{main._SEP}{main.RESET}")
+            actions = [main._SGR.sub("", line) for line in lines[separator + 1:separator + 5]]
+            for row, keys in zip(actions, ("159", "260", "37A", "48B")):
+                self.assertEqual("".join(row[i] for i in (2, 14, 35)), keys)
+            self.assertIn("B  Refresh all", actions[3])
+            narrow = [main._SGR.sub("", line) for line in main.render(state, (52, 24))]
+            narrow_separator = narrow.index(f"  {main._SEP[:49]}")
+            narrow_actions = narrow[narrow_separator + 1:narrow_separator + 5]
+            for row, keys in zip(narrow_actions, ("159", "260", "37A", "48B")):
+                self.assertEqual("".join(row[i] for i in (2, 13, 27)), keys)
+                self.assertLess(len(row), 52)
             self.assertIn(f"v{engine.MANAGER_VERSION}", lines[1])
             self.assertNotIn("26.1111.2228.0", lines[1])
             self.assertIn("Codex client v26.1111.2228.0", lines[-1])
-            header = next(line for line in lines if "Switch to" in line)
             main_row = next(line for line in lines if "Main instance" in line)
             personal_row = next(line for line in lines if "Personal " in line)
-            self.assertIn(f"{main.CODEX_BLUE}{main.BOLD}C{main.RESET} Switch to Claude", header)
-            self.assertNotIn("Codex", header)
-            self.assertIn("Change mode", header)
+            self.assertIn(f"{main.CODEX_BLUE}{main.BOLD}C{main.RESET} Switch to Claude", lines[2])
+            self.assertIn(f"{main.CODEX_BLUE}{main.BOLD}D{main.RESET} Detach profile", lines[2])
+            self.assertIn("Change mode", lines[2])
             self.assertIn(f"{main.GREEN}●{main.RESET}", main_row)
             self.assertNotIn("running", main_row)
             self.assertIn(f"Main instance{main.RESET}{main.MINT_GREEN} (Work account){main.RESET}", main_row)
@@ -1471,8 +1799,8 @@ assert started.wait(3)
             self.assertEqual(lines[lines.index(personal_row) + 1:lines.index(personal_row) + 3],
                              ["", f"  {main.GREY}{main._SEP}{main.RESET}"])
             self.assertTrue(main_row.endswith(f"{main.GREEN}●{main.RESET} {main.GREEN}✓{main.RESET} "
-                                              f"{main.YELLOW}20%{main.RESET} {main.GREY}(5h){main.RESET} "
-                                              f"{main.GREEN}70%{main.RESET} {main.GREY}(7d){main.RESET}"))
+                                              f"{main.YELLOW} 20%{main.RESET} {main.GREY}(5h){main.RESET} "
+                                              f"{main.GREEN} 70%{main.RESET} {main.GREY}(7d){main.RESET}"))
             self.assertTrue(personal_row.endswith(f"{main.GREEN}●{main.RESET} {main.GREY}✓{main.RESET}"))
             main._instances[app] = (running, False, "Work account")
             lines = main.render(state)
@@ -1487,9 +1815,9 @@ assert started.wait(3)
             self.assertTrue(idle_main.endswith(f"{main.GREY}○{main.RESET}"))
             self.assertTrue(any("Work account " in line for line in lines))
             with mock.patch.object(engine, "_current", engine.CLAUDE):
-                header = next(line for line in main.render(state) if "Switch to" in line)
-                self.assertIn(f"{main.ORANGE}{main.BOLD}C{main.RESET} Switch to Codex", header)
-                self.assertNotIn("Claude", header)
+                switch = next(line for line in main.render(state) if "Switch to" in line)
+                self.assertIn(f"{main.ORANGE}{main.BOLD}C{main.RESET} Switch to Codex", switch)
+                self.assertNotIn("Claude", switch)
 
     def test_first_menu_frame_after_switch_uses_both_apps_from_one_scan(self) -> None:
         claude, codex = engine.CLAUDE, engine.CODEX
@@ -2007,7 +2335,7 @@ assert started.wait(3)
         self.assertEqual(main._usage_badge(usage.ProfileUsage("Unavailable")), f" {main.GREY}✓{main.RESET}")
         result.rows.append(("7d", 84, ""))
         self.assertEqual(main._usage_badge(result),
-                         f" {main.GREEN}✓{main.RESET} {main.RED}16%{main.RESET} {main.GREY}(7d){main.RESET}")
+                         f" {main.GREEN}✓{main.RESET} {main.RED} 16%{main.RESET} {main.GREY}(7d){main.RESET}")
 
     def test_close_keeps_menu_responsive_and_uses_selected_app_and_profiles(self) -> None:
         profiles = self.root / engine.CODEX.profiles_dirname
@@ -2094,6 +2422,22 @@ assert started.wait(3)
                 with self.subTest(reset_at=reset_at):
                     self.assertEqual(usage.humanize_reset(reset_at), expected)
 
+    def test_usage_detail_shows_only_the_countdown_for_timed_windows_with_a_reset(self) -> None:
+        now = usage.datetime.fromisoformat("2026-11-15T12:00:00+00:00")
+        result = usage.ProfileUsage("Free", ok=True, rows=[
+            ("30d", 0, "2026-12-15T11:59:59Z"),
+            ("12h", 25, "2026-11-15T23:59:59Z"),
+            ("2d", 50, ""),
+            ("Fable", 60, "2026-11-16T12:00:00Z"),
+        ])
+        with mock.patch.object(usage, "datetime", wraps=usage.datetime) as clock:
+            clock.now.return_value = now
+            screen = main._SGR.sub("", "\n".join(main._usage_detail("Free", result, 100)))
+        self.assertIn("100% (29d 23h 59m)", screen)
+        self.assertIn("75% (11h 59m)", screen)
+        self.assertIn("50% (2d)", screen)
+        self.assertIn("40% (Fable, 1d)", screen)
+
     def test_usage_remaining_colors_at_thresholds(self) -> None:
         for remaining, color in ((100, main.GREEN), (51, main.GREEN), (50, main.YELLOW),
                                  (20, main.YELLOW), (19, main.RED), (0, main.RED)):
@@ -2141,9 +2485,14 @@ assert started.wait(3)
                         result = usage.fetch_all([("work", self.root)], app.key)[0]
                         self.assertFalse(result.ok)
                         self.assertEqual(result.error, reason)
-                        screen = "\n".join(main.render_usage([result], app.display))
+                        screen = "\n".join(main._usage_detail("Work", result, 79))
                         self.assertIn(f"{main.GREY}✓", screen)
-                        self.assertIn(reason, screen)
+                        if getattr(error, "code", None) == 401:
+                            self.assertEqual(result.login_issue, "Session expired")
+                            self.assertIn("2 Sign in", main._SGR.sub("", screen))
+                        else:
+                            self.assertFalse(result.login_issue)
+                            self.assertIn(reason, screen)
 
     def test_temporary_usage_failure_expires_windows_from_original_check(self) -> None:
         checked_at = usage.datetime.fromisoformat("2026-11-16T10:00:00+00:00").timestamp()

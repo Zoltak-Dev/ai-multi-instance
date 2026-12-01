@@ -65,19 +65,26 @@ In Shared history, the loaded profile appears next to **Main instance**. If a sw
 
 Claude always opens named profiles in separate windows. The tool launches the installed clients with a separate data directory for each isolated profile. Those directories live next to the tool under `ClaudeProfiles/` and `CodexProfiles/` and include saved sign-ins.
 
+### Run a Codex chat AFK
+
+1. Start a `/goal` in Codex Desktop using **Shared history**, then copy the chat link or ID. Example link `codex://threads/12345678-1234-4abc-8def-1234567890ab`.
+2. Open **Codex AFK** with `A`, then press `Enter` to start. Paste the link or ID and enter a total 5h quota budget such as `500%`, or leave it blank for unlimited rotation.
+
+The AFK screen shows the account, switches, 5h usage, elapsed time and the current Desktop or quota step. Press `Esc` to go back while AFK continues. The main menu shows the run status and `A` reopens it. Press `S` from either screen to stop rotation. A switch already in progress finishes before the manager returns control of the profiles. Use the Stop button in Codex Desktop to interrupt a turn already running there.
+
+For a `/goal`, AFK opens the chat in Codex Desktop and uses the **Resume goal** control in English or French. A goal that's already running keeps its current account until it hits a usage limit. At each selection, AFK checks live quotas and picks the account with the most 5h quota remaining, using 7d remaining to break ties. A full usage window makes an account ineligible. If every verified account is limited, AFK waits for the next useful reset and checks again. Profiles need a verified 5h quota to participate.
+
+The budget is based on consumption reported by the 5h quota meter during the run. Once an account starts, it can keep working until the task finishes or Codex hits its own limit. AFK checks the budget before switching or starting again after a reset, so a run configured for `500%` can end above `500%`.
+
 ### Check usage
 
-The menu shows the last known **remaining** quota for the `5h` and `7d` windows when available, then refreshes it in the background. A green `✓` means the last usage check succeeded. A grey `✓` means the tool couldn't verify the account.
+Press `8` in the main menu to cycle through the saved usage views.
 
-Press `8` to fetch current quotas for the selected app. Each account shows its own reset times and the limits reported by its plan. Claude may also report limits per model. A Codex profile loaded in Main instance appears there once.
+- **Compact** shows the remaining `5h` and `7d` quotas.
+- **Details** shows reset times, the account identifier when reported, and any other limits reported by the plan. Usage check errors appear alongside the profile.
+- **Hidden** keeps the profile list free of quota details.
 
-```text
-Main instance · Work
-5h         72% left   resets in 43m
-7d         38% left   resets in 2d 6h
-```
-
-Press `R` inside Usage to fetch again. If a request fails, the screen shows the reason. The tool uses the accounts already signed in to Claude or Codex to check their quotas.
+A green `✓` marks a successful account check in every view. A grey `✓` marks an unverified account. Signed-out and expired sessions show how to sign in again. Press `R` to refresh the highlighted account or `B` to refresh all accounts in the current app.
 
 ### Keyboard controls
 
@@ -91,14 +98,15 @@ Press `R` inside Usage to fetch again. If a request fails, the screen shows the 
 | `5` | Create or delete a desktop shortcut |
 | `6` | Delete a profile |
 | `7` | Create a profile |
-| `8` | Fetch current usage and reset times |
+| `8` | Cycle the saved quota view in the main menu |
 | `9` | Donate |
 | `0` | Quit the manager |
 | `C` | Switch between Claude and Codex |
 | `Space` | Select several profiles |
-| `T` | Sort by name or remaining quota in the menu or Usage. The choice is saved. |
-| `R` | Refresh the selected account, or all accounts in Usage |
+| `T` | Sort by name or remaining quota. The choice is saved. |
+| `R` / `B` | Refresh the highlighted account / all accounts in the current app |
 | `H` / `D` | Change Codex mode / attach or detach a profile in Shared history |
+| `A` | Open the Codex AFK screen in Shared history or view the current run |
 
 ## Tips
 
