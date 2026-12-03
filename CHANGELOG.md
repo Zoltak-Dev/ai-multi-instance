@@ -8,6 +8,8 @@
 - Attach the Windows installer to each GitHub release so the direct download stays current.
 - Add Codex AFK for continuing a Desktop goal across signed-in accounts, with a quota budget and a stop control.
 - Cycle compact, detailed, and hidden quota views in the menu. Show sign-in actions and allow refreshing one or all accounts.
+- Verify goal resumption after switching Codex accounts and add a switch test with a clear result and activity log.
+- Run automatic quota checks every five minutes while the manager has focus. Keep manual refresh available on demand.
 
 ## v2.1.0 — Shared history and live usage
 

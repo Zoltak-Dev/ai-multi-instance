@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from ctypes import Structure, byref, windll, wintypes
 from math import ceil, isfinite
 from pathlib import Path
@@ -113,8 +113,10 @@ def _show_cursor() -> None:
 
 
 # --- Text-prompt helpers (used by modal actions) -------------------------- #
-def ask(prompt: str) -> str:
+def ask(prompt: str, *, escape: bool = False) -> str:
     try:
+        if escape and sys.stdin.isatty() and sys.stdout.isatty():
+            return _ask_cancellable(prompt)
         return input(prompt).strip()
     except (EOFError, KeyboardInterrupt):
         print()
@@ -160,6 +162,30 @@ class _InputRecord(Structure):
 
 _held_launch_keys: set[tuple[int, int]] = set()
 _ARROW_KEYS = {0x25: "LEFT", 0x26: "UP", 0x27: "RIGHT", 0x28: "DOWN"}
+_console_focus_window = 0
+_console_tab_focused = True
+_get_console_window = windll.kernel32.GetConsoleWindow
+_get_console_window.restype = wintypes.HWND
+_get_foreground_window = windll.user32.GetForegroundWindow
+_get_foreground_window.restype = wintypes.HWND
+_get_window = windll.user32.GetWindow
+_get_window.argtypes = [wintypes.HWND, wintypes.UINT]
+_get_window.restype = wintypes.HWND
+_is_window_visible = windll.user32.IsWindowVisible
+_is_window_visible.argtypes = [wintypes.HWND]
+
+
+def _console_has_focus() -> bool:
+    console = _get_console_window()
+    owner = _get_window(console, 4) if console else None  # GW_OWNER
+    if owner:
+        # Windows Terminal owns the pseudoconsole HWND, even before the first key.
+        window = owner if _console_tab_focused else None
+    elif console and _is_window_visible(console):
+        window = console
+    else:
+        window = _console_focus_window if _console_tab_focused else None
+    return bool(window and window == _get_foreground_window())
 
 
 def _read_console_key(*, wait: bool = True) -> _InputRecord | None:
@@ -176,18 +202,27 @@ def _read_console_key(*, wait: bool = True) -> _InputRecord | None:
     return None
 
 
-def getkey(*, wait: bool = True) -> str:
+def getkey(*, wait: bool = True, literal: bool = False) -> str:
+    global _console_focus_window, _console_tab_focused
     record = _read_console_key() if wait else _read_console_key(wait=False)
     if record is None:
         if not wait:
             return ""
         ch = msvcrt.getwch()
+        _console_tab_focused = True
+        _console_focus_window = _get_foreground_window()
         if ch in ("\x00", "\xe0"):
             code = msvcrt.getwch()
-            return {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}.get(code, "")
+            keys = {"H": "UP", "P": "DOWN", "K": "LEFT", "M": "RIGHT"}
+            if literal:
+                keys.update({"G": "HOME", "O": "END", "S": "DELETE"})
+            return keys.get(code, "")
     elif record.kind != 1:  # KEY_EVENT
         if record.kind == 0x10:  # FOCUS_EVENT
             _held_launch_keys.clear()
+            # FOCUS_EVENT_RECORD's BOOL occupies the first field of the union.
+            _console_tab_focused = bool(record.key.down)
+            _console_focus_window = _get_foreground_window() if _console_tab_focused else 0
         return ""
     else:
         event = record.key
@@ -196,10 +231,17 @@ def getkey(*, wait: bool = True) -> str:
         if not event.down:
             _held_launch_keys.discard(identity)
             return ""
+        _console_tab_focused = True
+        _console_focus_window = _get_foreground_window()
         if key in _ARROW_KEYS:
             return _ARROW_KEYS[key]
         ch = event.char
-        if not event.modifiers & 0x0F:  # Alt and Ctrl, including AltGr.
+        if literal:
+            if key in (0x23, 0x24, 0x2E):
+                return {0x23: "END", 0x24: "HOME", 0x2E: "DELETE"}[key]
+            if ch.isprintable() or ch == "\b":
+                return ch * event.repeat
+        elif not event.modifiers & 0x0F:  # Alt and Ctrl, including AltGr.
             if 0x60 <= key <= 0x69:  # VK_NUMPAD0 through VK_NUMPAD9
                 ch = str(key - 0x60)
             elif 0x02 <= event.scan_code <= 0x0B:  # Top number row, regardless of layout.
@@ -216,11 +258,48 @@ def getkey(*, wait: bool = True) -> str:
         return "ENTER"
     if ch == "\x1b":
         return "ESC"
-    if ch == " ":
-        return "SPACE"
     if ch == "\x03":
         raise KeyboardInterrupt
-    return ch.lower()
+    if literal:
+        return ch
+    return "SPACE" if ch == " " else ch.lower()
+
+
+def _ask_cancellable(prompt: str) -> str:
+    value = ""
+    cursor = 0
+    columns = shutil.get_terminal_size().columns
+    prompt = _ellip(prompt, max(1, columns - 14))
+    width = max(1, columns - len(prompt) - 1)
+    while True:
+        start = max(0, cursor - width + 1)
+        visible = value[start:start + width]
+        move_back = len(visible) - (cursor - start)
+        sys.stdout.write(f"\r{prompt}{visible}\033[K" + (f"\033[{move_back}D" if move_back else ""))
+        sys.stdout.flush()
+        key = getkey(literal=True)
+        while not key:
+            key = getkey(literal=True)
+        if key in ("ESC", "\x1a", "ENTER"):
+            print()
+            return value.strip() if key == "ENTER" else ""
+        if key == "LEFT":
+            cursor = max(0, cursor - 1)
+        elif key == "RIGHT":
+            cursor = min(len(value), cursor + 1)
+        elif key == "HOME":
+            cursor = 0
+        elif key == "END":
+            cursor = len(value)
+        elif key == "DELETE":
+            value = value[:cursor] + value[cursor + 1:]
+        elif key.startswith("\b"):
+            start = max(0, cursor - len(key))
+            value = value[:start] + value[cursor:]
+            cursor = start
+        elif key not in ("UP", "DOWN") and key.isprintable():
+            value = value[:cursor] + key + value[cursor:]
+            cursor += len(key)
 
 
 # --- Live "running" probe (background, so the list stays fresh) ----------- #
@@ -232,7 +311,18 @@ _menu_usage: dict[tuple[engine.App, str | None], tuple[float, usage.ProfileUsage
 _usage_lock = threading.Lock()
 _refresh_instances = threading.Event()
 _refresh_usage = {app: threading.Event() for app in engine.APPS.values()}
+_quota_test_active = threading.Event()
 _close_pool = ThreadPoolExecutor(max_workers=1)
+_USAGE_REFRESH_SECONDS = 300
+
+
+class _QuotaUnfocused(Exception):
+    pass
+
+
+def _require_quota_focus() -> None:
+    if _quota_test_active.is_set() or not _console_has_focus():
+        raise _QuotaUnfocused
 
 
 def _scan_instances() -> None:
@@ -272,16 +362,28 @@ def _version_probe(app: engine.App) -> None:
 def _usage_probe(app: engine.App, first_scan: threading.Event,
                  first_main_usage: threading.Event | None) -> None:
     first_pass = True
-    previous_profile = None
-    previous_active: set[str | None] = set()
-    next_idle = 0.0
+    next_refresh = float("-inf")
     refresh_event = _refresh_usage[app]
+
+    def check_batch() -> None:
+        if refresh_event.is_set() or app is not engine.current_app():
+            raise _QuotaUnfocused
+        _require_quota_focus()
+
     first_scan.wait()
     while True:
-        if (first_pass or app is engine.current_app()) and (snapshot := _instances.get(app)) is not None:
-            running, main_running, profile = snapshot
+        now = time.monotonic()
+        due = (app is engine.current_app() and (now >= next_refresh or refresh_event.is_set())
+               and not _quota_test_active.is_set() and _console_has_focus())
+        if (first_pass or due) and (snapshot := _instances.get(app)) is not None:
+            profile = snapshot[2]
             root = engine.PROJECT_DIR / app.profiles_dirname
             try:
+                if due:
+                    refresh_event.clear()
+                    next_refresh = now
+                    if app is engine.CODEX:
+                        profile = engine.main_codex_profile(root)
                 targets = _usage_targets(app, root, [p.name for p in engine.list_profiles(root)], profile)
             except OSError:
                 if first_main_usage is not None:
@@ -295,46 +397,31 @@ def _usage_probe(app: engine.App, first_scan: threading.Event,
                     if first_main_usage is not None:
                         first_main_usage.set()
             first_pass = False
-            now = time.monotonic()
-            idle_due = now >= next_idle
-            if refresh := refresh_event.is_set():
-                refresh_event.clear()
-            cached = _menu_usage
-            active = {name for name in targets if (main_running if name is None else name in running)}
-            due = {}
-            for name, target in targets.items():
-                key = (app, profile if name is None else name)
-                if name in active:
-                    last = cached[key][0] if key in cached else float("-inf")
-                    ready = (name not in previous_active or now - last >= 60
-                             or (name is None and profile != previous_profile))
-                else:
-                    ready = idle_due
-                if refresh or ready:
-                    due[name] = target
-            if idle_due:
-                next_idle = now + 180
-            previous_profile, previous_active = profile, active
-            if first_main_usage is not None and None not in due:
-                first_main_usage.set()
             if due:
-                names = list(due)
-                for i, result in usage.fetch_as_ready(list(due.values()), app.key):
-                    name = names[i]
-                    if not refresh_event.is_set():
+                names = list(targets)
+                try:
+                    for i, result in usage.fetch_as_ready(list(targets.values()), app.key, check=check_batch):
+                        check_batch()
+                        name = names[i]
                         _publish_usage(app, root, profile, {name: result}, now)
-                    if first_main_usage is not None and name is None:
-                        first_main_usage.set()
-        elif first_main_usage is not None:
+                        if first_main_usage is not None and name is None:
+                            first_main_usage.set()
+                except _QuotaUnfocused:
+                    pass
+                else:
+                    next_refresh = now + _USAGE_REFRESH_SECONDS
+        if first_main_usage is not None:
             first_main_usage.set()
-        time.sleep(2)
+        remaining = next_refresh - time.monotonic()
+        time.sleep(max(0.2, min(2, remaining)) if app is engine.current_app() else 2)
 
 
 # --- UI state ------------------------------------------------------------- #
 class AfkSession:
-    def __init__(self, thread_id: str, budget: int | None) -> None:
+    def __init__(self, thread_id: str, budget: int | None, *, test_switch: bool = False) -> None:
         self.thread_id = thread_id
         self.budget = budget
+        self.test_switch = test_switch
         self.started = time.monotonic()
         self.ended: float | None = None
         self.finished_at: float | None = None
@@ -347,6 +434,8 @@ class AfkSession:
     @property
     def status(self) -> str:
         if self.ended is not None:
+            if self.test_switch:
+                return afk.TEST_PASSED if self.result.result() == afk.TEST_PASSED else afk.TEST_FAILED
             return "Stopped" if self.result.result() == "AFK stopped." else "Ended"
         if self.stop.is_set():
             return "Stopping"
@@ -355,6 +444,8 @@ class AfkSession:
     @property
     def status_color(self) -> str:
         if self.ended is not None:
+            if self.test_switch:
+                return GREEN if self.status == afk.TEST_PASSED else RED
             return GREY
         return GREEN if self.status == "Running" else YELLOW
 
@@ -581,6 +672,8 @@ def render(state: State, terminal: tuple[int, int] | None = None) -> list[str]:
     afk_label = ""
     if not is_claude or state.afk_session is not None:
         afk_label = "AFK" if narrow else "Codex AFK"
+        if state.afk_active:
+            afk_label = f"{GREEN}{afk_label}{RESET}"
     if narrow:
         shortcut = {"Create menu link": "Add link", "Create shortcut": "Add link",
                     "Delete menu link": "Del link", "Delete shortcut": "Del link"}.get(shortcut, "Links")
@@ -697,15 +790,14 @@ def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = N
     columns, height = terminal
     width = max(1, columns - 3)
     th = _theme(engine.CODEX)
-    lines = ["", f"  {BOLD}{th}◆ Codex AFK{RESET}", f"  {GREY}{_SEP[:width]}{RESET}"]
     session = state.afk_session
-    if session is None:
-        lines.extend(["", f"  {DIM}{_ellip('Start a /goal in Codex Desktop, then copy its chat link.', width)}{RESET}"])
-    else:
+    lines = ["", f"  {BOLD}{th}◆ Codex AFK{RESET}", f"  {GREY}{_SEP[:width]}{RESET}"]
+    if session is not None:
         progress = session.progress
         lines.extend(["", f"  {BOLD}{session.status_color}● {session.status}{RESET}"])
-        elapsed = (session.ended if session.ended is not None else now) - session.started
-        lines.append(f"  Elapsed    {DIM}{_afk_clock(elapsed)}{RESET}")
+        if not session.test_switch:
+            elapsed = (session.ended if session.ended is not None else now) - session.started
+            lines.append(f"  Elapsed    {DIM}{_afk_clock(elapsed)}{RESET}")
         if state.afk_active:
             detail = progress.phase
             if session.stop.is_set():
@@ -716,13 +808,16 @@ def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = N
             remaining = ceil(progress.retry_at - now)
             retry = f"Quota check in {_afk_clock(remaining)}" if remaining > 0 else "Checking quotas…"
             lines.append(f"  {DIM}{retry}{RESET}")
-        lines.append(f"  Chat       {DIM}{_ellip(session.thread_id, max(1, width - 11))}{RESET}")
-        lines.append(f"  Account    {MINT_GREEN}{_ellip(progress.account or '—', max(1, width - 11))}{RESET}")
-        lines.append(f"  Switches   {BOLD}{progress.switches}{RESET}")
-        budget = f"{session.budget}%" if session.budget is not None else "unlimited"
-        lines.append(f"  5h used    {BOLD}{progress.spent:g}%{RESET} {DIM}/ {budget}{RESET}")
+        if not session.test_switch:
+            lines.append(f"  Chat       {DIM}{_ellip(session.thread_id, max(1, width - 11))}{RESET}")
+            lines.append(f"  Account    {MINT_GREEN}{_ellip(progress.account or '—', max(1, width - 11))}{RESET}")
+            lines.append(f"  Switches   {BOLD}{progress.switches}{RESET}")
+            budget = f"{session.budget}%" if session.budget is not None else "unlimited"
+            lines.append(f"  5h used    {BOLD}{progress.spent:g}%{RESET} {DIM}/ {budget}{RESET}")
         if session.ended is not None:
-            lines.extend(["", f"  {_ellip(' '.join(session.result.result().split()), width)}"])
+            outcome = session.result.result()
+            if not session.test_switch or outcome != afk.TEST_PASSED:
+                lines.extend(["", f"  {_ellip(' '.join(outcome.split()), width)}"])
             if session.status == "Stopped":
                 lines.append(f"  {DIM}{_ellip('To stop a turn already running, use Stop in Codex Desktop.', width)}{RESET}")
 
@@ -732,6 +827,7 @@ def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = N
             links.insert(0, f"{th}{BOLD}S{RESET} Stop AFK")
     elif state.can_start_afk():
         links.insert(0, f"{th}{BOLD}Enter{RESET} {'New run' if session else 'Start'}")
+        links.insert(1, f"{th}{BOLD}T{RESET} Test switch")
     else:
         if engine.current_app() is not engine.CODEX:
             hint = "Switch to Codex with C in the menu to start a new run."
@@ -750,37 +846,60 @@ def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = N
     return [*lines[:max(1, height - len(footer) - 1)], "", *footer]
 
 
-def _start_codex_afk(state: State) -> None:
+def _start_codex_afk(state: State, *, test_switch: bool = False) -> None:
+    since_ms = time.time_ns() // 1_000_000
     columns, _ = shutil.get_terminal_size()
     th = _theme(engine.CODEX)
+    instructions = (
+        ["  Start a new /goal in any chat in the main Codex Desktop window.",
+         "  Choose a goal that will take a couple of minutes.",
+         "  Come back here and press Enter to test the switch. Esc cancels."]
+        if test_switch else
+        ["  Paste the link to your /goal chat in Codex Desktop.", f"  {DIM}Example  {afk.CHAT_LINK_EXAMPLE}{RESET}"]
+    )
     _draw(["", f"  {BOLD}{th}◆ Codex AFK{RESET}", f"  {GREY}{_SEP[:max(1, columns - 3)]}{RESET}", "",
-           "  Paste the link to your /goal chat in Codex Desktop.", f"  {DIM}Example  {afk.CHAT_LINK_EXAMPLE}{RESET}", ""])
+           *instructions, ""])
     _show_cursor()
+    budget = None
+    test_options = {}
     try:
-        while True:
-            target = ask("  Chat link or ID (empty to cancel): ")
-            if not target:
-                return
-            try:
-                thread_id = afk.chat_id(target)
-            except ValueError:
-                print(f"  {YELLOW}Use a Codex Desktop chat link or a valid chat ID.{RESET}")
-                continue
-            if afk.desktop_goal(thread_id) is not None:
-                break
-            print(f"  {YELLOW}No /goal found. Start one in Codex Desktop or paste another chat link.{RESET}")
-        while True:
-            amount = input("  Total 5h budget (e.g. 500%, empty = unlimited): ").strip()
-            if not amount:
-                budget = None
-                break
-            try:
-                budget = int(amount.removesuffix("%").strip())
-            except ValueError:
-                budget = 0
-            if budget > 0:
-                break
-            print("  Enter a positive whole percentage, such as 500%.")
+        if test_switch:
+            while True:
+                key = getkey()
+                if key == "ESC":
+                    return
+                if key != "ENTER":
+                    continue
+                if target := afk.new_test_goal(since_ms):
+                    thread_id, goal_id = target
+                    test_options["expected_goal_id"] = goal_id
+                    break
+                print(f"  {YELLOW}No new /goal yet. Start one in Codex Desktop, then press Enter again.{RESET}")
+        else:
+            while True:
+                target = ask("  Chat link or ID (Esc or empty to cancel): ", escape=True)
+                if not target:
+                    return
+                try:
+                    thread_id = afk.chat_id(target)
+                except ValueError:
+                    print(f"  {YELLOW}Use a Codex Desktop chat link or a valid chat ID.{RESET}")
+                    continue
+                if afk.desktop_goal(thread_id) is not None:
+                    break
+                print(f"  {YELLOW}No /goal found. Start one in Codex Desktop or paste another chat link.{RESET}")
+            while True:
+                amount = input("  Total 5h budget (e.g. 500%, empty = unlimited): ").strip()
+                if not amount:
+                    budget = None
+                    break
+                try:
+                    budget = int(amount.removesuffix("%").strip())
+                except ValueError:
+                    budget = 0
+                if budget > 0:
+                    break
+                print("  Enter a positive whole percentage, such as 500%.")
     except (EOFError, KeyboardInterrupt):
         return
     except (ValueError, OSError, sqlite3.Error) as error:
@@ -792,23 +911,28 @@ def _start_codex_afk(state: State) -> None:
         _hide_cursor()
         _full_clear()
 
-    session = state.afk_session = AfkSession(thread_id, budget)
+    session = state.afk_session = AfkSession(thread_id, budget, test_switch=test_switch)
 
     def work() -> None:
         try:
-            with _afk_console_input():
+            with nullcontext() if test_switch else _afk_console_input():
                 outcome = afk.run_desktop_goal(thread_id, session.events.put, budget=budget,
-                                               progress=session.events.put, stop=session.stop)
+                                                progress=session.events.put, stop=session.stop, test_switch=test_switch,
+                                                quota_focus=_console_has_focus, **test_options)
         except afk.Stopped:
-            outcome = "AFK stopped."
+            outcome = "Test cancelled." if test_switch else "AFK stopped."
         except Exception as error:
-            outcome = f"AFK ended · {error}"
+            outcome = str(error) if test_switch else f"AFK ended · {error}"
         finally:
             session.finished_at = time.monotonic()
             _refresh_instances.set()
             _refresh_usage[engine.CODEX].set()
+            if test_switch:
+                _quota_test_active.clear()
         session.result.set_result(outcome)
 
+    if test_switch:
+        _quota_test_active.set()
     threading.Thread(target=work, daemon=True).start()
 
 
@@ -828,7 +952,8 @@ def _poll_afk(state: State) -> None:
     if session.result.done() and session.events.empty():
         session.ended = session.finished_at if session.finished_at is not None else time.monotonic()
         if not state.afk_open and state.pending_switch is None:
-            state.status = f"{DIM}Codex AFK ended · A View run{RESET}"
+            state.status = (f"{session.status_color}{session.status} · A View test{RESET}" if session.test_switch
+                            else f"{DIM}Codex AFK ended · A View run{RESET}")
 
 
 def do_attach_or_detach(state: State) -> None:
@@ -1592,8 +1717,8 @@ def _dispatch(key: str, state: State) -> bool:
     if state.afk_open:
         if key in ("ESC", "a"):
             state.afk_open = False
-        elif key == "ENTER" and state.can_start_afk():
-            _start_codex_afk(state)
+        elif key in ("ENTER", "t") and state.can_start_afk():
+            _start_codex_afk(state, test_switch=key == "t")
         return True
     if key and state.pending_switch is not None and key not in ("ENTER", "1"):
         state.pending_switch = None
@@ -1712,7 +1837,7 @@ def loop() -> None:
         terminal = shutil.get_terminal_size()
         session = state.afk_session
         if state.afk_open:
-            elapsed = int(now - session.started) if state.afk_active else None
+            elapsed = int(now - session.started) if state.afk_active and not session.test_switch else None
             retry_at = session.progress.retry_at if state.afk_active else None
             countdown = max(0, ceil(retry_at - now)) if retry_at is not None else None
             sig = (state.afk_open, terminal, app, state.closing, session, elapsed, countdown,

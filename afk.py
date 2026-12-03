@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sqlite3
 import subprocess
 import time
@@ -24,7 +25,10 @@ _GOAL_STOP = {
     "budget_limited": "Goal reached its token budget.",
 }
 CHAT_LINK_EXAMPLE = "codex://threads/12345678-1234-4abc-8def-1234567890ab"
-_QUOTA_POLL_SECONDS = 60
+TEST_PASSED = "Test passed"
+TEST_FAILED = "Test failed"
+_RESUMABLE = ("paused", _USAGE_LIMIT)
+_QUOTA_POLL_SECONDS = 300
 
 
 @dataclass(frozen=True)
@@ -106,7 +110,8 @@ def _blocked_until(snapshot: usage.ProfileUsage, now: float) -> float:
 
 class _Rotation:
     def __init__(self, budget: int | None, report: Callable[[str], None],
-                 progress: Callable[[Progress], None] | None = None, stop: Event | None = None):
+                 progress: Callable[[Progress], None] | None = None, stop: Event | None = None,
+                 quota_focus: Callable[[], bool] | None = None):
         if budget is not None and budget <= 0:
             raise ValueError("Enter a positive 5h quota budget.")
         self.budget = budget
@@ -114,6 +119,7 @@ class _Rotation:
         self.on_progress = progress
         self.progress = Progress()
         self.stop = stop
+        self.quota_focus = quota_focus
         self.spent = 0.0
         self.cooldown: dict[tuple[str, str], float] = {}
 
@@ -129,11 +135,23 @@ class _Rotation:
             raise Stopped
 
     def fetch(self, targets: list[tuple[str, Path]]) -> list[usage.ProfileUsage]:
-        self.check_stop()
-        options = {"check": self.check_stop} if self.stop is not None else {}
+        def wait_for_focus() -> None:
+            while not self.has_quota_focus():
+                _watch_delay(self.stop)
+            self.check_stop()
+
+        phase = self.progress.phase
+        if not self.has_quota_focus():
+            self.set_phase("Bring the manager to the foreground to check quotas")
+        wait_for_focus()
+        self.set_phase(phase)
+        options = {"check": wait_for_focus} if self.stop is not None or self.quota_focus is not None else {}
         result = usage.fetch_all(targets, engine.CODEX.key, **options)
         self.check_stop()
         return result
+
+    def has_quota_focus(self) -> bool:
+        return self.quota_focus is None or self.quota_focus()
 
     def set_phase(self, phase: str) -> None:
         self.update(phase=phase)
@@ -142,13 +160,12 @@ class _Rotation:
         switched = previous is not None and previous != account.identity
         self.update(account=account.target[0], switches=self.progress.switches + switched, retry_at=None)
 
-    def select(self, *, excluded: tuple[str, str] | None = None,
-               check: Callable[[], None]) -> tuple[_Account, usage.ProfileUsage] | None:
+    def select(self, *, check: Callable[[], None]) -> tuple[_Account, usage.ProfileUsage] | None:
         while True:
             check()
             self.set_phase("Checking account quotas")
             running, _ = engine.running_instances(engine.CODEX)
-            accounts = [account for account in _accounts(running) if account.identity != excluded]
+            accounts = _accounts(running)
             if not accounts:
                 return None
             snapshots = self.fetch([account.target for account in accounts])
@@ -173,7 +190,7 @@ class _Rotation:
             if ready:
                 _, account, snapshot = min(ready, key=lambda candidate: candidate[0])
                 return account, snapshot
-            if excluded is not None or not wake:
+            if not wake:
                 return None
             delay = max(1, min(wake) - now)
             minutes, seconds = divmod(int(delay), 60)
@@ -196,7 +213,7 @@ class _Rotation:
         def sample(limited: bool = False, *, final: bool = False) -> None:
             nonlocal previous, next_poll
             self.check_stop()
-            if not limited and not final and time.monotonic() < next_poll:
+            if not limited and (not self.has_quota_focus() or (not final and time.monotonic() < next_poll)):
                 return
             next_poll = time.monotonic() + _QUOTA_POLL_SECONDS
             if _main_identity() != account.identity:
@@ -239,17 +256,25 @@ class _Rotation:
 
 _DESKTOP_UI = r"""
 $ErrorActionPreference = 'Stop'
+$request = ConvertFrom-Json ([Console]::In.ReadToEnd())
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $windows = @(Get-Process -Id @($request.pids) -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowHandle -ne [IntPtr]::Zero })
-if ($windows.Count -ne 1) { return }
+if ($windows.Count -ne 1) { 'window'; return }
 $root = [Windows.Automation.AutomationElement]::FromHandle($windows[0].MainWindowHandle)
 $scope = [Windows.Automation.TreeScope]::Descendants
-$elements = @($root.FindAll($scope, [Windows.Automation.Condition]::TrueCondition) |
-    Where-Object { -not $_.Current.IsOffscreen })
-$buttons = @($elements | Where-Object {
-    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and $_.Current.IsEnabled
-})
+$all = [Windows.Automation.Condition]::TrueCondition
+$elements = @($root.FindAll($scope, $all) | Where-Object { -not $_.Current.IsOffscreen })
+$resumeLabel = '^(Resume goal|Reprendre l.objectif)$'
+$pauseLabel = '^(Pause goal|Mettre (l.objectif )?en pause( l.objectif)?|Suspendre l.objectif)$'
+$confirmationLabel = '^(Resume (paused )?goal|Reprendre l.objectif( (mis )?en pause)?)\s*[?？]$'
+
+function Find-GoalButton($items, $label) {
+    $items | Where-Object {
+        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+        $_.Current.IsEnabled -and -not $_.Current.IsOffscreen -and $_.Current.Name -match $label
+    }
+}
 function Invoke-Button($button) {
     $pattern = $null
     if (-not $button.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern, [ref] $pattern)) {
@@ -258,47 +283,64 @@ function Invoke-Button($button) {
     $pattern.Invoke()
     return $true
 }
-function Confirm-Thread($content) {
-    foreach ($document in $elements) {
-        if ($document.Current.ControlType -ne [Windows.Automation.ControlType]::Document -or
-            $document.Current.AutomationId -ne 'RootWebArea') { continue }
-        $documentValue = $null
-        if ($document.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref] $documentValue)) {
-            $url = $documentValue.Current.Value
-        } elseif ($document.TryGetCurrentPattern([Windows.Automation.LegacyIAccessiblePattern]::Pattern, [ref] $documentValue)) {
-            $url = $documentValue.Current.Value
-        } else { continue }
-        if ($url -match '/local/') {
-            $thread = [regex]::Escape($request.thread_id)
-            return $url -match "/local/$thread(?:[/?#]|`$)"
+
+$knownChat = $false
+foreach ($document in $elements) {
+    if ($document.Current.ControlType -ne [Windows.Automation.ControlType]::Document -or
+        $document.Current.AutomationId -ne 'RootWebArea') { continue }
+    $value = $null
+    if ($document.TryGetCurrentPattern([Windows.Automation.ValuePattern]::Pattern, [ref] $value) -and
+        $value.Current.Value -match '/local/([0-9a-f-]{36})(?:[/?#]|$)') {
+        if ($Matches[1] -ne $request.thread_id) { 'different-chat'; return }
+        $knownChat = $true
+    }
+    if ($request.title -and ([string]$document.Current.Name).Trim() -ceq $request.title) { $knownChat = $true }
+}
+
+$goalChips = @($elements | Where-Object {
+    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button -and
+    $_.Current.IsEnabled -and $_.Current.ClassName -match '\bmin-h-token-button-composer\b' -and
+    $request.objective -and @($_.FindAll($scope, $all) | Where-Object {
+        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Text -and
+        (([string]$_.Current.Name).Trim() -replace '\s+', ' ') -ceq $request.objective
+    }).Count -gt 0
+})
+$knownChat = $knownChat -or ($request.unique_objective -and $goalChips.Count -eq 1)
+$headings = @($elements | Where-Object { $_.Current.Name -match $confirmationLabel })
+if ($request.pause_goal -and $headings.Count -gt 0) { 'button'; return }
+if ($headings.Count -gt 0) {
+    $walker = [Windows.Automation.TreeWalker]::ControlViewWalker
+    foreach ($heading in $headings) {
+        $container = $heading
+        while ($null -ne $container -and
+            $container.Current.ControlType -ne [Windows.Automation.ControlType]::Document -and
+            -not $container.Equals($root)) {
+            $content = $container.FindAll($scope, $all)
+            $resume = @(Find-GoalButton $content $resumeLabel)
+            if ($resume.Count -gt 0) {
+                if ($resume.Count -ne 1) { break }
+                $matchingObjective = @($content | Where-Object {
+                    $_.Current.ControlType -eq [Windows.Automation.ControlType]::Text -and
+                    (([string]$_.Current.Name).Trim() -replace '\s+', ' ') -ceq $request.objective
+                })
+                if (($knownChat -or $request.unique_objective) -and $matchingObjective.Count -gt 0 -and
+                    (Invoke-Button $resume[0])) { 'confirmed'; return }
+                break
+            }
+            $container = $walker.GetParent($container)
         }
     }
-    if ($request.confirm_only) { return $true }
-    if (-not $request.title) { return $false }
-    if ($root.Current.Name -ceq $request.title) { return $true }
-    $bounds = $content.Current.BoundingRectangle
-    $top = $root.Current.BoundingRectangle.Top
-    $composers = @($elements | Where-Object {
-        $_.Current.ControlType -eq [Windows.Automation.ControlType]::Edit -and
-        $_.Current.BoundingRectangle.Top -ge ($bounds.Top - 180)
-    })
-    if ($composers.Count -ne 1) { return $false }
-    $left = $composers[0].Current.BoundingRectangle.Left
-    $headers = @($elements | Where-Object {
-        $rect = $_.Current.BoundingRectangle
-        $_.Current.Name.Trim() -ceq $request.title -and
-        $rect.Left -ge ($left - 48) -and $rect.Top -lt [Math]::Min($bounds.Top, $top + 140)
-    })
-    return $headers.Count -gt 0
+    'confirmation-mismatch'
+    return
 }
-$confirmation = @($elements | Where-Object {
-    $_.Current.Name -match '^(Resume (paused )?goal|Reprendre l.objectif( en pause)?)\s*\?$'
-}).Count -gt 0
-if ($request.confirm_only -and -not $confirmation) { return }
-$resume = @($buttons | Where-Object { $_.Current.Name -match '^(Resume goal|Reprendre l.objectif)$' })
-if ($resume.Count -eq 1 -and (Confirm-Thread $resume[0]) -and (Invoke-Button $resume[0])) {
-    if ($confirmation) { 'confirmed' } else { 'invoked' }
-}
+if ($request.confirm_only) { 'confirmation-pending'; return }
+if (-not $knownChat) { 'different-chat'; return }
+$label = if ($request.pause_goal) { $pauseLabel } else { $resumeLabel }
+$buttons = @(Find-GoalButton $elements $label)
+if ($buttons.Count -eq 1 -and (Invoke-Button $buttons[0])) { 'invoked'; return }
+if ($buttons.Count -eq 0 -and $goalChips.Count -eq 1 -and -not $request.menu_opened -and
+    (Invoke-Button $goalChips[0])) { 'menu-opened'; return }
+'button'
 """
 
 
@@ -312,46 +354,75 @@ def desktop_goal(thread_id: str) -> tuple[str, str, int] | None:
         ).fetchone()
 
 
-def _desktop_title(thread_id: str) -> str:
-    database = engine.codex_main_home() / "state_5.sqlite"
+def new_test_goal(since_ms: int) -> tuple[str, str] | None:
+    database = engine.codex_main_home() / "goals_1.sqlite"
     if not database.is_file():
-        return ""
+        return None
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+        rows = connection.execute(
+            "SELECT thread_id, goal_id FROM thread_goals WHERE created_at_ms >= ? LIMIT 2", (since_ms,),
+        ).fetchall()
+    if len(rows) > 1:
+        raise ValueError("Multiple new goals found. Restart the test with one new goal.")
+    return rows[0] if rows else None
+
+
+def _resume_context(thread_id: str, goal_id: str) -> tuple[str, str, bool]:
+    title = ""
+    state = engine.codex_main_home() / "state_5.sqlite"
+    if state.is_file():
+        with closing(sqlite3.connect(state.as_uri() + "?mode=ro", uri=True)) as connection:
+            row = connection.execute(
+                "SELECT title FROM (SELECT id, trim(COALESCE(NULLIF(name, ''), title)) AS title, "
+                "count(*) OVER (PARTITION BY trim(COALESCE(NULLIF(name, ''), title))) AS matches "
+                "FROM threads WHERE archived = 0) WHERE id = ? AND matches = 1", (thread_id,),
+            ).fetchone()
+            title = row[0] if row else ""
+    database = engine.codex_main_home() / "goals_1.sqlite"
     with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
         row = connection.execute(
-            "SELECT title FROM (SELECT id, trim(COALESCE(NULLIF(name, ''), title)) AS title, "
-            "count(*) OVER (PARTITION BY trim(COALESCE(NULLIF(name, ''), title))) AS matches "
-            "FROM threads WHERE archived = 0) WHERE id = ? AND matches = 1", (thread_id,),
+            "SELECT objective FROM thread_goals WHERE thread_id = ? AND goal_id = ?", (thread_id, goal_id),
         ).fetchone()
-    return row[0] if row else ""
+        if row is None:
+            return title, "", False
+        objective = " ".join(row[0].split())
+        others = connection.execute("SELECT objective FROM thread_goals WHERE thread_id != ?", (thread_id,))
+        unique = bool(objective) and all(" ".join(other.split()) != objective for other, in others)
+        return title, objective, unique
 
 
-def _click_desktop_resume(pids: list[int], *, confirmation_only: bool, title: str, thread_id: str,
-                          stop: Event | None = None) -> str:
-    payload = json.dumps(dict(pids=pids, confirm_only=confirmation_only, title=title, thread_id=thread_id))
-    command = "$request = ConvertFrom-Json @'\n" + payload + "\n'@\n" + _DESKTOP_UI
-    encoded = base64.b64encode(command.encode("utf-16-le")).decode("ascii")
+def _click_desktop_goal(pids: list[int], *, confirmation_only: bool, context: tuple[str, str, bool],
+                        thread_id: str, menu_opened: bool = False, pause_goal: bool = False,
+                        stop: Event | None = None) -> str:
+    title, objective, unique = context
+    payload = json.dumps(dict(pids=pids, confirm_only=confirmation_only, title=title, objective=objective,
+                              unique_objective=unique, thread_id=thread_id, menu_opened=menu_opened,
+                              pause_goal=pause_goal))
+    encoded = base64.b64encode(_DESKTOP_UI.encode("utf-16-le")).decode("ascii")
     args = ["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded]
     if stop is None:
         try:
-            result = subprocess.run(args, capture_output=True, text=True, timeout=10, creationflags=engine.NO_WINDOW)
+            result = subprocess.run(args, input=payload, capture_output=True, text=True, timeout=10,
+                                    creationflags=engine.NO_WINDOW)
         except subprocess.TimeoutExpired:
-            return ""
-        return result.stdout.strip() if result.returncode == 0 else ""
+            return "ui-timeout"
+        return result.stdout.strip() if result.returncode == 0 else "ui-error"
     if stop.is_set():
         raise Stopped
-    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
                           creationflags=engine.NO_WINDOW) as process:
         deadline = time.monotonic() + 10
         try:
             while not stop.is_set():
                 try:
-                    output, _ = process.communicate(timeout=0.2)
+                    output, _ = process.communicate(input=payload, timeout=0.2)
                     if stop.is_set():
                         break
-                    return output.strip() if process.returncode == 0 else ""
+                    return output.strip() if process.returncode == 0 else "ui-error"
                 except subprocess.TimeoutExpired:
+                    payload = None
                     if time.monotonic() >= deadline:
-                        return ""
+                        return "ui-timeout"
             raise Stopped
         finally:
             if process.poll() is None:
@@ -365,15 +436,49 @@ def _watch_delay(stop: Event | None) -> None:
         raise Stopped
 
 
+def _pause_test_goal(thread_id: str, goal_id: str, exe: Path, check: Callable[[], None],
+                     stop: Event | None) -> tuple[str, str, int]:
+    check()
+    context = _resume_context(thread_id, goal_id)
+    engine.launch_default_slot(exe, codex_chat=thread_id)
+    deadline = time.monotonic() + 15
+    menu_opened = invoked = link_opened = False
+    while True:
+        check()
+        goal = desktop_goal(thread_id)
+        if goal is None or goal[0] != goal_id:
+            raise RuntimeError("The test goal was removed or replaced.")
+        if goal[1] in _RESUMABLE:
+            return goal
+        if goal[1] in _GOAL_STOP:
+            raise RuntimeError(f"{_GOAL_STOP[goal[1]]} Create a longer goal for the test.")
+        if time.monotonic() >= deadline:
+            raise RuntimeError("Codex Desktop could not pause the test goal.")
+        if not invoked and (pids := engine.default_slot_pids(engine.CODEX)):
+            attempt = _click_desktop_goal(pids, confirmation_only=False, context=context, thread_id=thread_id,
+                                          menu_opened=menu_opened, pause_goal=True, stop=stop)
+            menu_opened |= attempt == "menu-opened"
+            invoked = attempt == "invoked"
+            if attempt == "different-chat" and not link_opened:
+                os.startfile(f"codex://threads/{thread_id}")
+                link_opened = True
+                menu_opened = False
+        _watch_delay(stop)
+
+
 def _watch_desktop_goal(thread_id: str, previous: tuple[str, str, int], report: Callable[[str], None],
                         sample: Callable[[], None], *, phase: Callable[[str], None] | None = None,
-                        stop: Event | None = None) -> str:
-    title = _desktop_title(thread_id)
+                        stop: Event | None = None, test_switch: bool = False) -> str:
     pressed = ""
     resume_window = frozenset()
     waiting_for_resume = previous[1] != "active"
+    context = _resume_context(thread_id, previous[0]) if waiting_for_resume else ("", "", False)
     deadline = time.monotonic() + 45
     seen_desktop = False
+    attempt = ""
+    link_opened = False
+    menu_opened = False
+    resume_revision = previous[2]
     if phase is not None:
         phase("Waiting for Resume goal in Desktop" if waiting_for_resume else "Goal active in Codex Desktop")
     while True:
@@ -382,15 +487,23 @@ def _watch_desktop_goal(thread_id: str, previous: tuple[str, str, int], report: 
         if goal is None or goal[0] != previous[0]:
             return "The selected goal was removed or replaced."
         _, status, updated = goal
-        if status in _GOAL_STOP:
-            return _GOAL_STOP[status]
-        if status == "active" and waiting_for_resume:
+        if waiting_for_resume and (status == "active" or (status == "complete" and pressed)):
+            if test_switch and not pressed:
+                return "The goal resumed before the test could invoke Resume goal."
             waiting_for_resume = False
             report("Goal resumed in Codex Desktop.")
+            if test_switch:
+                return TEST_PASSED
             if phase is not None:
                 phase("Goal active in Codex Desktop")
-        if status == _USAGE_LIMIT and (not waiting_for_resume or updated != previous[2]):
-            return _USAGE_LIMIT
+        if status in _GOAL_STOP:
+            return _GOAL_STOP[status]
+        if status == _USAGE_LIMIT:
+            if test_switch and pressed and updated > resume_revision:
+                report("Goal resumed and hit the new account's usage limit.")
+                return TEST_PASSED
+            if not test_switch and (not waiting_for_resume or updated != previous[2]):
+                return _USAGE_LIMIT
         if status == "paused" and not waiting_for_resume:
             return "Goal paused in Codex Desktop."
         pids = engine.default_slot_pids(engine.CODEX)
@@ -399,47 +512,88 @@ def _watch_desktop_goal(thread_id: str, previous: tuple[str, str, int], report: 
         seen_desktop |= bool(pids)
         if waiting_for_resume and pressed and frozenset(pids) != resume_window:
             return "Codex Desktop changed during goal resumption. Open the goal and try again."
+        if waiting_for_resume and time.monotonic() >= deadline:
+            return {
+                "different-chat": "Could not verify the selected chat in Codex Desktop.",
+                "confirmation-mismatch": "The Resume goal dialog did not match the saved objective.",
+                "confirmation-pending": "The goal stayed inactive after Resume goal was invoked.",
+                "confirmed": "Codex Desktop accepted Resume goal, but the goal did not start.",
+                "ui-error": "Windows accessibility could not read Codex Desktop.",
+                "ui-timeout": "Windows accessibility stopped responding.",
+                "window": "The Codex Desktop window was unavailable.",
+            }.get(attempt, "Resume goal button unavailable. Open the chat in Codex Desktop and press Resume goal.")
         if waiting_for_resume and pids and pressed != "confirmed":
+            if not pressed:
+                resume_revision = updated
             options = {"stop": stop} if stop is not None else {}
-            pressed = _click_desktop_resume(pids, confirmation_only=bool(pressed), title=title,
-                                            thread_id=thread_id, **options) or pressed
-            if pressed:
+            if menu_opened:
+                options["menu_opened"] = True
+            attempt = _click_desktop_goal(pids, confirmation_only=bool(pressed), context=context,
+                                          thread_id=thread_id, **options)
+            if attempt in ("invoked", "confirmed"):
+                pressed = attempt
                 resume_window = frozenset(pids)
                 if phase is not None:
-                    phase("Resume requested · waiting for Desktop")
-        if waiting_for_resume and time.monotonic() >= deadline:
-            return "Resume goal button unavailable. Open the chat in Codex Desktop and press Resume goal."
+                    phase("Confirming the goal" if pressed == "invoked" else "Waiting for the goal to start")
+            if attempt == "confirmed":
+                report("Resume confirmed in Codex Desktop.")
+            elif attempt == "menu-opened":
+                menu_opened = True
+            elif attempt == "different-chat" and not link_opened:
+                link_opened = True
+                menu_opened = False
+                try:
+                    os.startfile(f"codex://threads/{thread_id}")
+                except OSError:
+                    report("Windows could not reopen the chat link.")
         _watch_delay(stop)
 
 
 def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
-                     budget: int | None = None, test_switch: bool = False,
-                     progress: Callable[[Progress], None] | None = None, stop: Event | None = None) -> str:
+                     budget: int | None = None, test_switch: bool = False, expected_goal_id: str | None = None,
+                     progress: Callable[[Progress], None] | None = None, stop: Event | None = None,
+                     quota_focus: Callable[[], bool] | None = None) -> str:
     """Continue a saved /goal in the visible Codex app across account changes."""
     if not engine.shared_codex_history(engine.CODEX):
         raise RuntimeError("Choose Shared history to run Codex AFK.")
     goal = desktop_goal(thread_id)
     if goal is None:
         raise RuntimeError("No /goal found. Start one in Codex Desktop first.")
-    if test_switch and goal[1] != "paused":
-        raise RuntimeError("Mets d’abord le /goal en pause dans Codex Desktop.")
+    if expected_goal_id is not None and goal[0] != expected_goal_id:
+        raise RuntimeError("The test goal was replaced.")
     if goal[1] in _GOAL_STOP:
-        return _GOAL_STOP[goal[1]]
+        outcome = _GOAL_STOP[goal[1]]
+        return f"{outcome} Create a longer goal for the test." if test_switch else outcome
     goal_id = goal[0]
     exe = engine.find_app_exe(app=engine.CODEX)
     if exe is None:
         raise RuntimeError("Codex desktop is not installed.")
-    rotation = _Rotation(budget, report, progress=progress, stop=stop)
+    rotation = _Rotation(budget, report, progress=progress, stop=stop,
+                         quota_focus=None if test_switch else quota_focus)
     current = _main_identity()
     if test_switch:
         if current is None:
             raise RuntimeError("Sign in to the main Codex account before testing the switch.")
-        report("Limite d’usage simulée sur le premier compte.")
+        running, _ = engine.running_instances(engine.CODEX)
+        candidates = [account for account in _accounts(running) if account.name is not None]
+        if not candidates:
+            return "Save a second signed-in Codex account and close its isolated window."
+        rotation.set_phase("Checking quotas for the account switch")
+        snapshots = rotation.fetch([account.target for account in candidates])
+        now = time.time()
+        test_account, _ = min(zip(candidates, snapshots), key=lambda candidate: (
+            not (candidate[1].ok and candidate[1].rows and _blocked_until(candidate[1], now) <= now),
+            not candidate[1].ok,
+        ))
 
     def check_account() -> None:
         rotation.check_stop()
         if _main_identity() != current:
             raise RuntimeError("The main Codex account changed during AFK.")
+
+    if test_switch and goal[1] not in _RESUMABLE:
+        rotation.set_phase("Pausing the test goal before switching accounts")
+        goal = _pause_test_goal(thread_id, goal_id, exe, check_account, stop)
 
     def check() -> None:
         check_account()
@@ -450,17 +604,21 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
     keep_active = bool(goal[1] == "active" and current is not None and engine.default_slot_pids(engine.CODEX))
     while True:
         rotation.check_stop()
-        if keep_active:
+        if test_switch:
+            account = test_account
+            report(f"Switching to {account.target[0]}…")
+        elif keep_active:
             account = _Account(None, current, ("Main instance", engine.codex_main_home().parent))
             rotation.set_phase("Checking the current account")
             initial, = rotation.fetch([account.target])
         else:
-            selection = rotation.select(excluded=current if test_switch else None, check=check)
+            selection = rotation.select(check=check)
             if selection is None:
                 return "No signed-in account with verified 5h quota is available."
             account, initial = selection
 
-        _report_account(account, initial, report)
+        if not test_switch:
+            _report_account(account, initial, report)
         if keep_active:
             check_account()
         else:
@@ -484,17 +642,17 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
             return "Codex Desktop did not load the selected account."
         rotation.account_started(account, current)
         current = account.identity
-        sample = rotation.track(account, initial)
-        watch_options = {}
-        if progress is not None:
-            watch_options["phase"] = rotation.set_phase
-        if stop is not None:
-            watch_options["stop"] = stop
-        rotation.check_stop()
-        outcome = _watch_desktop_goal(thread_id, goal, report, sample, **watch_options)
+        if test_switch:
+            report("Account switched. Waiting for the same goal.")
+        sample = check_account if test_switch else rotation.track(account, initial)
+        outcome = _watch_desktop_goal(thread_id, goal, report, sample,
+                                      phase=rotation.set_phase if progress is not None else None,
+                                      stop=stop, test_switch=test_switch)
         keep_active = False
         rotation.check_stop()
-        if test_switch or outcome != _USAGE_LIMIT:
+        if test_switch:
+            return outcome
+        if outcome != _USAGE_LIMIT:
             if progress is not None and _main_identity() == current:
                 rotation.set_phase("Checking final quota usage")
                 sample(final=True)
