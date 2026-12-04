@@ -38,6 +38,7 @@ class Progress:
     spent: float = 0.0
     retry_at: float | None = None
     phase: str = "Preparing"
+    quota_remaining: tuple[str, ...] = ()
 
 
 class Stopped(Exception):
@@ -110,8 +111,7 @@ def _blocked_until(snapshot: usage.ProfileUsage, now: float) -> float:
 
 class _Rotation:
     def __init__(self, budget: int | None, report: Callable[[str], None],
-                 progress: Callable[[Progress], None] | None = None, stop: Event | None = None,
-                 quota_focus: Callable[[], bool] | None = None):
+                 progress: Callable[[Progress], None] | None = None, stop: Event | None = None):
         if budget is not None and budget <= 0:
             raise ValueError("Enter a positive 5h quota budget.")
         self.budget = budget
@@ -119,7 +119,6 @@ class _Rotation:
         self.on_progress = progress
         self.progress = Progress()
         self.stop = stop
-        self.quota_focus = quota_focus
         self.spent = 0.0
         self.cooldown: dict[tuple[str, str], float] = {}
 
@@ -135,30 +134,20 @@ class _Rotation:
             raise Stopped
 
     def fetch(self, targets: list[tuple[str, Path]]) -> list[usage.ProfileUsage]:
-        def wait_for_focus() -> None:
-            while not self.has_quota_focus():
-                _watch_delay(self.stop)
-            self.check_stop()
-
-        phase = self.progress.phase
-        if not self.has_quota_focus():
-            self.set_phase("Bring the manager to the foreground to check quotas")
-        wait_for_focus()
-        self.set_phase(phase)
-        options = {"check": wait_for_focus} if self.stop is not None or self.quota_focus is not None else {}
-        result = usage.fetch_all(targets, engine.CODEX.key, **options)
+        self.check_stop()
+        check = self.check_stop if self.stop is not None else None
+        result = usage.fetch_all(targets, engine.CODEX.key, check=check)
         self.check_stop()
         return result
-
-    def has_quota_focus(self) -> bool:
-        return self.quota_focus is None or self.quota_focus()
 
     def set_phase(self, phase: str) -> None:
         self.update(phase=phase)
 
-    def account_started(self, account: _Account, previous: tuple[str, str] | None) -> None:
+    def account_started(self, account: _Account, previous: tuple[str, str] | None,
+                        snapshot: usage.ProfileUsage) -> None:
         switched = previous is not None and previous != account.identity
-        self.update(account=account.target[0], switches=self.progress.switches + switched, retry_at=None)
+        self.update(account=account.target[0], switches=self.progress.switches + switched, retry_at=None,
+                    quota_remaining=_remaining_quota(snapshot))
 
     def select(self, *, check: Callable[[], None]) -> tuple[_Account, usage.ProfileUsage] | None:
         while True:
@@ -213,7 +202,7 @@ class _Rotation:
         def sample(limited: bool = False, *, final: bool = False) -> None:
             nonlocal previous, next_poll
             self.check_stop()
-            if not limited and (not self.has_quota_focus() or (not final and time.monotonic() < next_poll)):
+            if not limited and not final and time.monotonic() < next_poll:
                 return
             next_poll = time.monotonic() + _QUOTA_POLL_SECONDS
             if _main_identity() != account.identity:
@@ -236,7 +225,8 @@ class _Rotation:
                 elif new_used >= old_used:
                     self.spent += new_used - old_used
                     previous = current
-                self.update(spent=self.spent)
+            if snapshot.ok:
+                self.update(spent=self.spent, quota_remaining=_remaining_quota(snapshot))
             if limited:
                 if self.budget is not None and (previous is None or current is None):
                     raise RuntimeError("Could not measure the 5h usage before switching. Check quotas and retry.")
@@ -551,8 +541,7 @@ def _watch_desktop_goal(thread_id: str, previous: tuple[str, str, int], report: 
 
 def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
                      budget: int | None = None, test_switch: bool = False, expected_goal_id: str | None = None,
-                     progress: Callable[[Progress], None] | None = None, stop: Event | None = None,
-                     quota_focus: Callable[[], bool] | None = None) -> str:
+                     progress: Callable[[Progress], None] | None = None, stop: Event | None = None) -> str:
     """Continue a saved /goal in the visible Codex app across account changes."""
     if not engine.shared_codex_history(engine.CODEX):
         raise RuntimeError("Choose Shared history to run Codex AFK.")
@@ -568,8 +557,7 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
     exe = engine.find_app_exe(app=engine.CODEX)
     if exe is None:
         raise RuntimeError("Codex desktop is not installed.")
-    rotation = _Rotation(budget, report, progress=progress, stop=stop,
-                         quota_focus=None if test_switch else quota_focus)
+    rotation = _Rotation(budget, report, progress=progress, stop=stop)
     current = _main_identity()
     if test_switch:
         if current is None:
@@ -581,7 +569,7 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
         rotation.set_phase("Checking quotas for the account switch")
         snapshots = rotation.fetch([account.target for account in candidates])
         now = time.time()
-        test_account, _ = min(zip(candidates, snapshots), key=lambda candidate: (
+        test_account, test_snapshot = min(zip(candidates, snapshots), key=lambda candidate: (
             not (candidate[1].ok and candidate[1].rows and _blocked_until(candidate[1], now) <= now),
             not candidate[1].ok,
         ))
@@ -605,7 +593,7 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
     while True:
         rotation.check_stop()
         if test_switch:
-            account = test_account
+            account, initial = test_account, test_snapshot
             report(f"Switching to {account.target[0]}…")
         elif keep_active:
             account = _Account(None, current, ("Main instance", engine.codex_main_home().parent))
@@ -640,7 +628,7 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
                 return "The main Codex window changed during the account switch."
         if _main_identity() != account.identity:
             return "Codex Desktop did not load the selected account."
-        rotation.account_started(account, current)
+        rotation.account_started(account, current, initial)
         current = account.identity
         if test_switch:
             report("Account switched. Waiting for the same goal.")
@@ -666,10 +654,12 @@ def run_desktop_goal(thread_id: str, report: Callable[[str], None], *,
             return "The goal changed before the account switch. Check the open chat."
 
 
+def _remaining_quota(snapshot: usage.ProfileUsage) -> tuple[str, ...]:
+    return tuple(f"{label} {100 - window[0]:g}% left" for label in ("5h", "7d")
+                 if snapshot.ok and (window := _window(snapshot, label)))
+
+
 def _report_account(account: _Account, snapshot: usage.ProfileUsage, report: Callable[[str], None]) -> None:
-    remaining = []
-    for label in ("5h", "7d"):
-        if window := _window(snapshot, label):
-            remaining.append(f"{label} {100 - window[0]:g}% left")
+    remaining = _remaining_quota(snapshot)
     quotas = f" ({', '.join(remaining)})" if remaining else ""
     report(f"Using {account.target[0]}{quotas}…")

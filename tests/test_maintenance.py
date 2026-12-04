@@ -351,16 +351,14 @@ class MaintenanceTests(unittest.TestCase):
                   mock.patch.object(afk, "_click_desktop_goal", side_effect=click_goal) as click,
                   mock.patch.object(afk.os, "startfile") as open_link,
                   mock.patch.object(afk.time, "sleep")):
-                focus = mock.Mock(return_value=False)
                 result = afk.run_desktop_goal("chat", mock.Mock(), test_switch=True,
-                                              expected_goal_id="goal", quota_focus=focus)
+                                              expected_goal_id="goal")
 
         self.assertEqual(result, afk.TEST_PASSED)
         self.assertEqual(opened, [("chat", original_auth, "active"), ("chat", next_auth, "paused")])
         open_link.assert_called_once_with("codex://threads/chat")
         self.assertEqual(click.call_count, 5)
         quota.assert_called_once()
-        focus.assert_not_called()
 
     def test_codex_afk_test_requires_a_fresh_limit_after_clicking_resume(self) -> None:
         previous = ("goal", "usage_limited", 4)
@@ -421,29 +419,29 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(launch.call_args.args[0], "Backup")
         self.assertEqual(watch.call_args.args[:2], ("chat", goal))
 
-    def test_codex_afk_defers_required_quota_check_while_unfocused(self) -> None:
+    def test_codex_afk_refreshes_current_quota_at_poll_interval_and_limit(self) -> None:
         identity = ("current", "workspace")
         account = afk._Account(None, identity, ("Main instance", self.root))
-        quota = usage.ProfileUsage("Main instance", ok=True, rows=[("5h", 80, "")])
-        focus = mock.Mock(return_value=False)
-        rotation = afk._Rotation(None, mock.Mock(), quota_focus=focus)
+        initial = usage.ProfileUsage("Main instance", ok=True, rows=[("5h", 60, "")])
+        quota = usage.ProfileUsage("Main instance", ok=True, rows=[("5h", 80, ""), ("7d", 30, "")])
+        rotation = afk._Rotation(None, mock.Mock())
         with (mock.patch.object(afk, "_main_identity", return_value=identity),
               mock.patch.object(afk.time, "monotonic", return_value=0) as clock,
               mock.patch.object(usage, "fetch_all", return_value=[quota]) as fetch,
               mock.patch.object(afk, "_watch_delay") as wait):
-            sample = rotation.track(account, quota)
-            clock.return_value = 300
+            sample = rotation.track(account, initial)
+            clock.return_value = 299
             sample()
             fetch.assert_not_called()
-
-            def refocus(_stop):
-                fetch.assert_not_called()
-                focus.return_value = True
-
-            wait.side_effect = refocus
+            clock.return_value = 300
+            sample()
+            sample()
+            fetch.assert_called_once_with([("Main instance", engine.codex_main_home().parent)], "codex", check=None)
+            self.assertEqual(rotation.progress.spent, 20)
+            self.assertEqual(rotation.progress.quota_remaining, ("5h 20% left", "7d 70% left"))
             sample(True)
-        wait.assert_called_once()
-        fetch.assert_called_once()
+            self.assertEqual(fetch.call_count, 2)
+        wait.assert_not_called()
 
     def test_codex_afk_prioritizes_verified_quota_and_waits_for_reset(self) -> None:
         identities = [(name, "workspace") for name in ("empty", "weekly", "partial", "first", "best")]
@@ -489,10 +487,16 @@ class MaintenanceTests(unittest.TestCase):
         self._codex_auth_fixture(codex_profiles / "Work" / ".codex" / "auth.json", "work", "test")
         self._codex_auth_fixture(codex_profiles / "Third" / ".codex" / "auth.json", "third", "test")
         reports = []
-        chosen = []
+        opened = []
         progress = []
         stop = Event()
-        goal = ("goal", "paused", 1)
+        goal = ("goal", "active", 1)
+        goal_updates = iter([
+            ("goal", afk._USAGE_LIMIT, 2),
+            ("goal", afk._USAGE_LIMIT, 2),
+            ("goal", "active", 3),
+            ("goal", afk._USAGE_LIMIT, 4),
+        ])
 
         def snapshot(name, five, weekly):
             return usage.ProfileUsage(name, ok=True, rows=[("5h", five, ""), ("7d", weekly, "")])
@@ -500,32 +504,38 @@ class MaintenanceTests(unittest.TestCase):
         def fetch(targets, app, *, check):
             check()
             if len(targets) == 1:
-                return [snapshot(targets[0][0], 45 if len(chosen) == 1 else 100, 100)]
+                five, weekly = {1: (0, 1), 2: (45, 100), 4: (100, 100)}[goal[2]]
+                return [snapshot(targets[0][0], five, weekly)]
             return [snapshot(name, 0, {"Main instance": 1, "Work": 2, "Third": 3,
                                       "Original main account": 100}[name]) for name, _ in targets]
 
-        def watch(thread, previous, report, sample, **options):
+        def watch_delay(stop_event):
             nonlocal goal
-            self.assertEqual(thread, "chat")
-            self.assertIs(options["stop"], stop)
-            self.assertIsNone(sample())
-            chosen.append(engine._codex_auth(auth)[1][0])
-            goal = ("goal", "usage_limited", goal[2] + 1)
-            return afk._USAGE_LIMIT
+            self.assertIs(stop_event, stop)
+            goal = next(goal_updates)
+
+        def launch_chat(_exe, *, codex_chat):
+            opened.append((codex_chat, engine._codex_auth(auth)[1][0]))
 
         with (mock.patch.object(engine, "_current", engine.CODEX),
               mock.patch.object(engine, "PROJECT_DIR", self.root),
               mock.patch.object(engine, "codex_main_home", return_value=home),
               mock.patch.object(engine, "find_app_exe", return_value=self.root / "ChatGPT.exe"),
-              mock.patch.object(engine, "running_instances", return_value=({}, [])),
-              mock.patch.object(engine, "launch_default_slot") as launch,
+              mock.patch.object(engine, "running_instances", return_value=({}, [123])),
+              mock.patch.object(engine, "close_default_slot", return_value=1) as close,
+              mock.patch.object(engine, "launch_default_slot", side_effect=launch_chat),
               mock.patch.object(afk, "desktop_goal", side_effect=lambda _: goal),
-              mock.patch.object(afk, "_watch_desktop_goal", side_effect=watch),
+              mock.patch.object(afk, "_resume_context", return_value=("Chat", "Objective", True)),
+              mock.patch.object(afk, "_click_desktop_goal", side_effect=["invoked", "confirmed"]) as click,
+              mock.patch.object(afk, "_watch_delay", side_effect=watch_delay),
               mock.patch.object(usage, "fetch_all", side_effect=fetch)):
             outcome = afk.run_desktop_goal("chat", reports.append, budget=50, progress=progress.append, stop=stop)
 
-        self.assertEqual(chosen, ["personal", "work"])
-        self.assertEqual(launch.call_count, 2)
+        self.assertEqual(opened, [("chat", "personal"), ("chat", "work")])
+        close.assert_called_once()
+        self.assertEqual([(call.kwargs["thread_id"], call.kwargs["confirmation_only"])
+                          for call in click.call_args_list], [("chat", False), ("chat", True)])
+        self.assertIn("Goal resumed in Codex Desktop.", reports)
         self.assertIn("145% of 50%", outcome)
         self.assertEqual((progress[-1].account, progress[-1].switches, progress[-1].spent), ("Work", 1, 145))
 
@@ -533,12 +543,12 @@ class MaintenanceTests(unittest.TestCase):
         state = main.State()
         ready = Event()
 
-        def run(thread_id, report, *, budget, progress, stop, test_switch, quota_focus):
+        def run(thread_id, report, *, budget, progress, stop, test_switch):
             self.assertEqual(thread_id, afk.chat_id(afk.CHAT_LINK_EXAMPLE))
             self.assertEqual(budget, 500)
             self.assertFalse(test_switch)
-            self.assertIs(quota_focus, main._console_has_focus)
-            progress(afk.Progress(account="Backup", switches=2, spent=125))
+            progress(afk.Progress(account="Backup", switches=2, spent=125,
+                                  quota_remaining=("5h 20% left", "7d 70% left")))
             report("Goal resumed in Codex Desktop.")
             ready.set()
             if stop.wait(5):
@@ -547,6 +557,7 @@ class MaintenanceTests(unittest.TestCase):
 
         with (mock.patch.object(engine, "_current", engine.CODEX),
               mock.patch.object(engine, "PROJECT_DIR", self.root),
+              mock.patch.object(main, "_console_has_focus", return_value=False) as focus,
               mock.patch.object(main, "ask", return_value=afk.CHAT_LINK_EXAMPLE),
               mock.patch("builtins.input", return_value="500%"),
               mock.patch.object(main, "_draw"), mock.patch.object(main, "_full_clear"),
@@ -575,6 +586,7 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertIs(state.afk_session, session)
                 dashboard = main._SGR.sub("", "\n".join(main.render_afk(state, (80, 24), now=session.started + 2)))
                 self.assertIn("Account    Backup", dashboard)
+                self.assertIn("Quota      5h 20% left · 7d 70% left", dashboard)
                 self.assertIn("Switches   2", dashboard)
                 self.assertIn("125% / 500%", dashboard)
                 self.assertIn("Elapsed    00:00:02", dashboard)
@@ -588,9 +600,11 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertFalse(state.afk_active)
                 ended = main.render_afk(state, (80, 24), now=session.started + 5)
                 self.assertEqual(ended, main.render_afk(state, (80, 24), now=session.started + 10))
+                self.assertIn("AFK stopped.", "\n".join(main.render_afk(state, (80, 14))))
             finally:
                 session.stop.set()
         worker.assert_called_once()
+        focus.assert_not_called()
 
     def test_afk_test_shortcut_waits_for_a_new_goal_and_shows_failure(self) -> None:
         state = main.State()

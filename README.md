@@ -74,13 +74,13 @@ The AFK screen shows the account, switches, 5h usage, elapsed time and the curre
 
 To test a switch, open **Codex AFK** and press `T`. Start a new `/goal` in the main Codex Desktop window, then return to the manager and press **Enter**. The test checks quotas once at the start. It prefers a saved account with quota available and tries another saved account if none has quota. The test passes when the manager invokes **Resume goal** and the same goal resumes, including when it immediately hits the new account's usage limit.
 
-For a `/goal`, AFK opens the chat in Codex Desktop and uses the **Resume goal** control in English or French. A goal that's already running keeps its current account until it hits a usage limit. At each selection, AFK checks live quotas and picks the account with the most 5h quota remaining, using 7d remaining to break ties. A full usage window makes an account ineligible. If every verified account is limited, AFK waits for the next useful reset and checks again. Profiles need a verified 5h quota to participate.
+For a `/goal`, AFK opens the chat in Codex Desktop and uses the **Resume goal** control in English or French. A goal that's already running keeps its current account until it hits a usage limit. At each selection, AFK checks live quotas and picks the account with the most 5h quota remaining, using 7d remaining to break ties. A full usage window makes an account ineligible. If every verified account is limited, AFK waits for the next useful reset and checks again. Profiles need a verified 5h quota to participate. Account checks and switches continue while the manager is in the background.
 
 The budget is based on consumption reported by the 5h quota meter during the run. Once an account starts, it can keep working until the task finishes or Codex hits its own limit. AFK checks the budget before switching or starting again after a reset, so a run configured for `500%` can end above `500%`.
 
 ### Check usage
 
-Automatic quota checks run every five minutes for the selected app while the manager has focus. If a check comes due in the background, it runs as soon as the manager regains focus. Manual refreshes run on demand. A running Codex goal can continue in the background. Normal AFK waits for the manager to regain focus when it needs a quota check to switch accounts.
+Automatic quota checks run every five minutes for the selected app while the manager has focus. If a check comes due in the background, it runs as soon as the manager regains focus. Manual refreshes run on demand. During Codex AFK, the active account's remaining quota also updates every five minutes in the background.
 
 Press `8` in the main menu to cycle through the saved usage views.
 

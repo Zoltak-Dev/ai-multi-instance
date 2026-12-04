@@ -820,6 +820,9 @@ def render_afk(state: State, terminal: tuple[int, int], *, now: float | None = N
                 lines.extend(["", f"  {_ellip(' '.join(outcome.split()), width)}"])
             if session.status == "Stopped":
                 lines.append(f"  {DIM}{_ellip('To stop a turn already running, use Stop in Codex Desktop.', width)}{RESET}")
+        if not session.test_switch and progress.quota_remaining:
+            quotas = " · ".join(progress.quota_remaining)
+            lines.append(f"  Quota      {DIM}{_ellip(quotas, max(1, width - 11))}{RESET}")
 
     links = [f"{th}{BOLD}Esc{RESET} Back to menu"]
     if state.afk_active:
@@ -918,7 +921,7 @@ def _start_codex_afk(state: State, *, test_switch: bool = False) -> None:
             with nullcontext() if test_switch else _afk_console_input():
                 outcome = afk.run_desktop_goal(thread_id, session.events.put, budget=budget,
                                                 progress=session.events.put, stop=session.stop, test_switch=test_switch,
-                                                quota_focus=_console_has_focus, **test_options)
+                                                **test_options)
         except afk.Stopped:
             outcome = "Test cancelled." if test_switch else "AFK stopped."
         except Exception as error:
